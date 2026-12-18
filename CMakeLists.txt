@@ -157,7 +157,7 @@ endif()
 if(MSDF_ATLAS_INSTALL)
     set(MSDF_ATLAS_CONFIG_PATH "lib/cmake/msdf-atlas-gen")
 
-    # install tree package config
+    # Install tree package config
     write_basic_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/msdf-atlas-gen-config-version.cmake"
         VERSION ${PROJECT_VERSION}
@@ -171,7 +171,7 @@ if(MSDF_ATLAS_INSTALL)
         NO_CHECK_REQUIRED_COMPONENTS_MACRO
     )
 
-    # build tree package config
+    # Build tree package config
     configure_file(
         cmake/msdf-atlas-gen-config.cmake.in
         msdf-atlas-gen-config.cmake
