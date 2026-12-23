@@ -1,0 +1,640 @@
+
+#include "gpu-generator.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cuda_runtime.h>
+#include "gpu-math.h"
+
+namespace msdf_atlas {
+namespace gpu {
+
+// Pixels are processed in tiles of 8 x 4, one tile per 32 threads, so that threads which run together work on nearby pixels of the same glyph.
+#define TILE_W 8
+#define TILE_H 4
+#define TILE_SIZE (TILE_W*TILE_H)
+#define TILES_PER_BLOCK 2
+#define BLOCK_SIZE (TILES_PER_BLOCK*TILE_SIZE)
+
+/// Glyphs with more contours than this are left to the CPU
+#define MAX_CONTOURS 96
+/// Maximum number of pixels in GPU memory at once
+#define MAX_BATCH_PIXELS (128<<20)
+/// Maximum number of pixel-edge pairs per launch of the distance kernel, keeps each launch short
+#define MAX_LAUNCH_WORK 1.5e8
+
+#define PROTECTED 1
+
+struct Scene {
+    const Glyph *glyphs;
+    const Contour *contours;
+    const Edge *edges;
+    int glyphCount;
+    /// Outputs of the distance kernel
+    float *field;
+    signed char *match;
+    unsigned char *stencil;
+    int *ambiguous;
+};
+
+struct Pixel {
+    int glyph;
+    int x, y;
+    int index;
+};
+
+/// Finds the pixel assigned to the current thread. Returns false if there is none.
+static DEV bool locatePixel(Pixel &pixel, const Scene &scene, int firstTile, int tileCount) {
+    int tile = blockIdx.x*TILES_PER_BLOCK+threadIdx.x/TILE_SIZE;
+    if (tile >= tileCount)
+        return false;
+    tile += firstTile;
+    int lo = 0, hi = scene.glyphCount-1;
+    while (lo < hi) {
+        int mid = (lo+hi+1)>>1;
+        if (scene.glyphs[mid].tileStart <= tile)
+            lo = mid;
+        else
+            hi = mid-1;
+    }
+    const Glyph &g = scene.glyphs[lo];
+    tile -= g.tileStart;
+    int tilesPerRow = (g.w+TILE_W-1)/TILE_W;
+    int lane = threadIdx.x%TILE_SIZE;
+    pixel.glyph = lo;
+    pixel.x = tile%tilesPerRow*TILE_W+lane%TILE_W;
+    pixel.y = tile/tilesPerRow*TILE_H+lane/TILE_W;
+    pixel.index = g.pixelStart+pixel.y*g.w+pixel.x;
+    return pixel.x < g.w && pixel.y < g.h;
+}
+
+/// OverlappingContourCombiner
+static DEV MultiDistance overlappingDistance(const Scene &scene, const Glyph &g, Vec2 p, double &trueDistance) {
+    MultiDistance contourDistances[MAX_CONTOURS];
+    Selector shape, inner, outer;
+    shape.reset(), inner.reset(), outer.reset();
+    int contourCount = g.contourEnd-g.contourStart;
+    const Contour *contours = scene.contours+g.contourStart;
+    for (int i = 0; i < contourCount; ++i) {
+        Selector selector;
+        selector.reset();
+        for (int e = contours[i].edgeStart; e < contours[i].edgeEnd; ++e)
+            selector.addEdge(scene.edges, e, p);
+        MultiDistance d = selector.distance(scene.edges, p);
+        contourDistances[i] = d;
+        shape.merge(selector);
+        if (contours[i].winding > 0 && d.resolve() >= 0)
+            inner.merge(selector);
+        if (contours[i].winding < 0 && d.resolve() <= 0)
+            outer.merge(selector);
+    }
+    trueDistance = shape.trueDistance();
+
+    MultiDistance shapeDistance = shape.distance(scene.edges, p);
+    MultiDistance innerDistance = inner.distance(scene.edges, p);
+    MultiDistance outerDistance = outer.distance(scene.edges, p);
+    double innerScalar = innerDistance.resolve(), outerScalar = outerDistance.resolve();
+    MultiDistance distance;
+    double scalar;
+    int winding;
+    if (innerScalar >= 0 && fabs(innerScalar) <= fabs(outerScalar)) {
+        distance = innerDistance, scalar = innerScalar;
+        winding = 1;
+        for (int i = 0; i < contourCount; ++i)
+            if (contours[i].winding > 0) {
+                double s = contourDistances[i].resolve();
+                if (fabs(s) < fabs(outerScalar) && s > scalar)
+                    distance = contourDistances[i], scalar = s;
+            }
+    } else if (outerScalar <= 0 && fabs(outerScalar) < fabs(innerScalar)) {
+        distance = outerDistance, scalar = outerScalar;
+        winding = -1;
+        for (int i = 0; i < contourCount; ++i)
+            if (contours[i].winding < 0) {
+                double s = contourDistances[i].resolve();
+                if (fabs(s) < fabs(innerScalar) && s < scalar)
+                    distance = contourDistances[i], scalar = s;
+            }
+    } else
+        return shapeDistance;
+    for (int i = 0; i < contourCount; ++i)
+        if (contours[i].winding != winding) {
+            double s = contourDistances[i].resolve();
+            if (s*scalar >= 0 && fabs(s) < fabs(scalar))
+                distance = contourDistances[i], scalar = s;
+        }
+    if (scalar == shapeDistance.resolve())
+        distance = shapeDistance;
+    return distance;
+}
+
+/// Computes the distance field and corrects its signs (generateDistanceField, multiDistanceSignCorrection)
+template <int N>
+__global__ void distanceKernel(Scene scene, int firstTile, int tileCount) {
+    Pixel pixel;
+    if (!locatePixel(pixel, scene, firstTile, tileCount))
+        return;
+    const Glyph &g = scene.glyphs[pixel.glyph];
+    Vec2 p = { (pixel.x+.5)/g.scale-g.translate.x, (pixel.y+.5)/g.scale-g.translate.y };
+
+    double trueDistance;
+    MultiDistance d = overlappingDistance(scene, g, p, trueDistance);
+    float v[4] = {
+        float(g.mapScale*(d.r+g.mapTranslate)),
+        float(g.mapScale*(d.g+g.mapTranslate)),
+        float(g.mapScale*(d.b+g.mapTranslate)),
+        float(g.mapScale*(trueDistance+g.mapTranslate))
+    };
+
+    int winding = 0;
+    for (int e = scene.contours[g.contourStart].edgeStart; e < scene.contours[g.contourEnd-1].edgeEnd; ++e)
+        winding += windingContribution(scene.edges[e], p);
+    bool fill = winding != 0;
+    float doubleZero = g.zeroValue+g.zeroValue;
+    float m = median(v[0], v[1], v[2]);
+    signed char match = 1;
+    if (m == g.zeroValue) {
+        match = 0;
+        *scene.ambiguous = 1;
+    } else if ((m > g.zeroValue) != fill) {
+        v[0] = doubleZero-v[0], v[1] = doubleZero-v[1], v[2] = doubleZero-v[2];
+        match = -1;
+    }
+    if (N >= 4 && (v[3] > g.zeroValue) != fill)
+        v[3] = doubleZero-v[3];
+
+    for (int i = 0; i < N; ++i)
+        scene.field[N*pixel.index+i] = v[i];
+    scene.match[pixel.index] = match;
+}
+
+/// Second pass of multiDistanceSignCorrection - pixels exactly on the edge follow the majority of their neighbors
+template <int N>
+__global__ void ambiguousSignKernel(Scene scene, int tileCount) {
+    Pixel pixel;
+    if (!locatePixel(pixel, scene, 0, tileCount))
+        return;
+    const Glyph &g = scene.glyphs[pixel.glyph];
+    const signed char *match = scene.match+pixel.index;
+    if (*match)
+        return;
+    int neighborMatch = 0;
+    if (pixel.x > 0) neighborMatch += match[-1];
+    if (pixel.x < g.w-1) neighborMatch += match[1];
+    if (pixel.y > 0) neighborMatch += match[-g.w];
+    if (pixel.y < g.h-1) neighborMatch += match[g.w];
+    if (neighborMatch < 0) {
+        float *v = scene.field+N*pixel.index;
+        for (int i = 0; i < 3; ++i)
+            v[i] = g.zeroValue+g.zeroValue-v[i];
+    }
+}
+
+// ERROR CORRECTION - see MSDFErrorCorrection.cpp
+
+/// MSDFErrorCorrection::protectCorners, one thread per edge
+__global__ void protectCornersKernel(Scene scene, const int *edgeGlyphs, int edgeCount) {
+    int i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i >= edgeCount || !(scene.edges[i].flags&EDGE_STARTS_WITH_CORNER))
+        return;
+    const Glyph &g = scene.glyphs[edgeGlyphs[i]];
+    Vec2 p = scene.edges[i].p[0];
+    int l = (int) floor(g.scale*(p.x+g.translate.x)-.5);
+    int b = (int) floor(g.scale*(p.y+g.translate.y)-.5);
+    // Several threads may write to the same pixel, but always the same value
+    for (int y = max(b, 0); y <= min(b+1, g.h-1); ++y)
+        for (int x = max(l, 0); x <= min(l+1, g.w-1); ++x)
+            scene.stencil[g.pixelStart+y*g.w+x] = PROTECTED;
+}
+
+static DEV bool edgeBetweenTexelsChannel(const float *a, const float *b, int channel) {
+    double t = (a[channel]-.5)/(a[channel]-b[channel]);
+    if (t > 0 && t < 1) {
+        float c[3] = { mixf(a[0], b[0], t), mixf(a[1], b[1], t), mixf(a[2], b[2], t) };
+        return median(c[0], c[1], c[2]) == c[channel];
+    }
+    return false;
+}
+
+/// Returns true if texel a has to be protected because of an edge between texels a, b
+static DEV bool isExtremeAtEdge(const float *a, const float *b, float radius) {
+    float am = median(a[0], a[1], a[2]);
+    float bm = median(b[0], b[1], b[2]);
+    if (!(fabsf(am-.5f)+fabsf(bm-.5f) < radius))
+        return false;
+    for (int i = 0; i < 3; ++i)
+        if (a[i] != am && edgeBetweenTexelsChannel(a, b, i))
+            return true;
+    return false;
+}
+
+static DEV bool isExtremeAtEdgeReverse(const float *a, const float *b, float radius) {
+    // The interpolation in edgeBetweenTexelsChannel isn't perfectly symmetrical, so the order of the texels must be the same as in the CPU version
+    float am = median(a[0], a[1], a[2]);
+    float bm = median(b[0], b[1], b[2]);
+    if (!(fabsf(am-.5f)+fabsf(bm-.5f) < radius))
+        return false;
+    for (int i = 0; i < 3; ++i)
+        if (b[i] != bm && edgeBetweenTexelsChannel(a, b, i))
+            return true;
+    return false;
+}
+
+/// MSDFErrorCorrection::protectEdges, rearranged so that each thread only decides about its own pixel
+template <int N>
+__global__ void protectEdgesKernel(Scene scene, int tileCount) {
+    Pixel pixel;
+    if (!locatePixel(pixel, scene, 0, tileCount) || scene.stencil[pixel.index]&PROTECTED)
+        return;
+    const Glyph &g = scene.glyphs[pixel.glyph];
+    const float *c = scene.field+N*pixel.index;
+    int row = N*g.w;
+    double texel = fabs(g.mapScale/g.scale);
+    float radius = float(1.001*texel);
+    float diagonalRadius = float(1.001*sqrt(texel*texel+texel*texel));
+    bool l = pixel.x > 0, r = pixel.x < g.w-1, b = pixel.y > 0, t = pixel.y < g.h-1;
+    if (
+        (r && isExtremeAtEdge(c, c+N, radius)) ||
+        (l && isExtremeAtEdgeReverse(c-N, c, radius)) ||
+        (t && isExtremeAtEdge(c, c+row, radius)) ||
+        (b && isExtremeAtEdgeReverse(c-row, c, radius)) ||
+        (r && t && isExtremeAtEdge(c, c+row+N, diagonalRadius)) ||
+        (l && b && isExtremeAtEdgeReverse(c-row-N, c, diagonalRadius)) ||
+        (l && t && isExtremeAtEdge(c, c+row-N, diagonalRadius)) ||
+        (r && b && isExtremeAtEdgeReverse(c-row+N, c, diagonalRadius))
+    )
+        scene.stencil[pixel.index] = PROTECTED;
+}
+
+/// BaseArtifactClassifier (only answers whether there is an artifact)
+struct Classifier {
+    double span;
+    bool isProtected;
+
+    DEV bool rangeTest(double at, double bt, double xt, float am, float bm, float xm) const {
+        if ((am > .5f && bm > .5f && xm <= .5f) || (am < .5f && bm < .5f && xm >= .5f) || (!isProtected && median(am, bm, xm) != xm)) {
+            double axSpan = (xt-at)*span, bxSpan = (bt-xt)*span;
+            return !(xm >= am-axSpan && xm <= am+axSpan && xm >= bm-bxSpan && xm <= bm+bxSpan);
+        }
+        return false;
+    }
+};
+
+#define ARTIFACT_T_EPSILON .01
+
+static DEV bool hasLinearArtifactInner(const Classifier &classifier, float am, float bm, const float *a, const float *b, float dA, float dB) {
+    double t = (double) dA/(dA-dB);
+    if (t > ARTIFACT_T_EPSILON && t < 1-ARTIFACT_T_EPSILON) {
+        float xm = median(mixf(a[0], b[0], t), mixf(a[1], b[1], t), mixf(a[2], b[2], t));
+        return classifier.rangeTest(0, 1, t, am, bm, xm);
+    }
+    return false;
+}
+
+static DEV bool hasLinearArtifact(const Classifier &classifier, float am, const float *a, const float *b) {
+    float bm = median(b[0], b[1], b[2]);
+    return fabsf(am-.5f) >= fabsf(bm-.5f) && (
+        hasLinearArtifactInner(classifier, am, bm, a, b, a[1]-a[0], b[1]-b[0]) ||
+        hasLinearArtifactInner(classifier, am, bm, a, b, a[2]-a[1], b[2]-b[1]) ||
+        hasLinearArtifactInner(classifier, am, bm, a, b, a[0]-a[2], b[0]-b[2])
+    );
+}
+
+static DEV float interpolatedMedian(const float *a, const float *l, const float *q, double t) {
+    return float(median(t*(t*q[0]+l[0])+a[0], t*(t*q[1]+l[1])+a[1], t*(t*q[2]+l[2])+a[2]));
+}
+
+static DEV bool hasDiagonalArtifactInner(const Classifier &classifier, float am, float dm, const float *a, const float *l, const float *q, float dA, float dBC, float dD, double tEx0, double tEx1) {
+    double t[2];
+    int solutions = solveQuadratic(t, dD-dBC+dA, dBC-dA-dA, dA);
+    for (int i = 0; i < solutions; ++i) {
+        if (t[i] > ARTIFACT_T_EPSILON && t[i] < 1-ARTIFACT_T_EPSILON) {
+            float xm = interpolatedMedian(a, l, q, t[i]);
+            if (classifier.rangeTest(0, 1, t[i], am, dm, xm))
+                return true;
+            for (int j = 0; j < 2; ++j) {
+                double tEx = j ? tEx1 : tEx0;
+                if (tEx > 0 && tEx < 1) {
+                    float em = interpolatedMedian(a, l, q, tEx);
+                    if (tEx > t[i] ? classifier.rangeTest(0, tEx, t[i], am, em, xm) : classifier.rangeTest(tEx, 1, t[i], em, dm, xm))
+                        return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static DEV bool hasDiagonalArtifact(const Classifier &classifier, float am, const float *a, const float *b, const float *c, const float *d) {
+    float dm = median(d[0], d[1], d[2]);
+    if (!(fabsf(am-.5f) >= fabsf(dm-.5f)))
+        return false;
+    float l[3], q[3];
+    double tEx[3];
+    for (int i = 0; i < 3; ++i) {
+        float abc = a[i]-b[i]-c[i];
+        l[i] = -a[i]-abc;
+        q[i] = d[i]+abc;
+        tEx[i] = -.5*l[i]/q[i];
+    }
+    return (
+        hasDiagonalArtifactInner(classifier, am, dm, a, l, q, a[1]-a[0], b[1]-b[0]+c[1]-c[0], d[1]-d[0], tEx[0], tEx[1]) ||
+        hasDiagonalArtifactInner(classifier, am, dm, a, l, q, a[2]-a[1], b[2]-b[1]+c[2]-c[1], d[2]-d[1], tEx[1], tEx[2]) ||
+        hasDiagonalArtifactInner(classifier, am, dm, a, l, q, a[0]-a[2], b[0]-b[2]+c[0]-c[2], d[0]-d[2], tEx[2], tEx[0])
+    );
+}
+
+/// MSDFErrorCorrection::findErrors
+static DEV bool isArtifact(const float *c, int N, const Glyph &g, int x, int y, bool isProtected, double minDeviationRatio) {
+    double texel = fabs(g.mapScale/g.scale);
+    Classifier straight = { minDeviationRatio*texel, isProtected };
+    Classifier diagonal = { minDeviationRatio*sqrt(texel*texel+texel*texel), isProtected };
+    float cm = median(c[0], c[1], c[2]);
+    int row = N*g.w;
+    const float *l = c-N, *r = c+N, *b = c-row, *t = c+row;
+    bool hasL = x > 0, hasR = x < g.w-1, hasB = y > 0, hasT = y < g.h-1;
+    return (
+        (hasL && hasLinearArtifact(straight, cm, c, l)) ||
+        (hasB && hasLinearArtifact(straight, cm, c, b)) ||
+        (hasR && hasLinearArtifact(straight, cm, c, r)) ||
+        (hasT && hasLinearArtifact(straight, cm, c, t)) ||
+        (hasL && hasB && hasDiagonalArtifact(diagonal, cm, c, l, b, b-N)) ||
+        (hasR && hasB && hasDiagonalArtifact(diagonal, cm, c, r, b, b+N)) ||
+        (hasL && hasT && hasDiagonalArtifact(diagonal, cm, c, l, t, t-N)) ||
+        (hasR && hasT && hasDiagonalArtifact(diagonal, cm, c, r, t, t+N))
+    );
+}
+
+static DEV void storePixel(unsigned char &dst, float x) {
+    dst = (unsigned char) ~int(255.5f-255.f*(x >= 0.f && x <= 1.f ? x : float(x > 0.f)));
+}
+
+static DEV void storePixel(float &dst, float x) {
+    dst = x;
+}
+
+/// Finds and corrects artifacts and writes the finished pixels into the atlas
+template <typename T, int N>
+__global__ void outputKernel(Scene scene, int tileCount, T *atlas, int atlasWidth, bool errorCorrection, double minDeviationRatio) {
+    Pixel pixel;
+    if (!locatePixel(pixel, scene, 0, tileCount))
+        return;
+    const Glyph &g = scene.glyphs[pixel.glyph];
+    const float *c = scene.field+N*pixel.index;
+    float v[4];
+    for (int i = 0; i < N; ++i)
+        v[i] = c[i];
+    if (errorCorrection && isArtifact(c, N, g, pixel.x, pixel.y, scene.stencil[pixel.index]&PROTECTED, minDeviationRatio))
+        v[0] = v[1] = v[2] = median(v[0], v[1], v[2]);
+    T *dst = atlas+N*((size_t) atlasWidth*(g.atlasY+pixel.y)+g.atlasX+pixel.x);
+    for (int i = 0; i < N; ++i)
+        storePixel(dst[i], v[i]);
+}
+
+// HOST CODE
+
+typedef std::chrono::steady_clock Clock;
+
+static double msSince(Clock::time_point &start) {
+    Clock::time_point now = Clock::now();
+    double ms = std::chrono::duration<double, std::milli>(now-start).count();
+    start = now;
+    return ms;
+}
+
+static bool failed(cudaError_t error, const char *what) {
+    if (error != cudaSuccess)
+        fprintf(stderr, "GPU error (%s): %s\n", what, cudaGetErrorString(error));
+    return error != cudaSuccess;
+}
+
+#define CHECK(call) do { if (failed(call, #call)) return false; } while (false)
+
+/// Memory on the GPU which frees itself
+template <typename T>
+class DeviceArray {
+    T *data;
+    size_t capacity;
+public:
+    DeviceArray() : data(nullptr), capacity(0) { }
+    ~DeviceArray() { cudaFree(data); }
+    DeviceArray(const DeviceArray &) = delete;
+    DeviceArray &operator=(const DeviceArray &) = delete;
+    operator T *() const { return data; }
+    bool resize(size_t size) {
+        if (size > capacity) {
+            cudaFree(data);
+            data = nullptr, capacity = 0;
+            CHECK(cudaMalloc(&data, size*sizeof(T)));
+            capacity = size;
+        }
+        return true;
+    }
+    bool upload(const std::vector<T> &src) {
+        if (!resize(src.size()))
+            return false;
+        CHECK(cudaMemcpy(data, src.data(), src.size()*sizeof(T), cudaMemcpyHostToDevice));
+        return true;
+    }
+};
+
+static Vec2 toVec2(const msdfgen::Vector2 &v) {
+    return Vec2 { v.x, v.y };
+}
+
+/// The glyphs of one batch in the form of plain arrays
+struct FlatGlyphs {
+    std::vector<Glyph> glyphs;
+    std::vector<Contour> contours;
+    std::vector<Edge> edges;
+    std::vector<int> edgeGlyphs;
+    int pixels = 0, tiles = 0;
+
+    void add(const GlyphGeometry &glyph) {
+        const msdfgen::Shape &shape = glyph.getShape();
+        Glyph g = { };
+        g.scale = glyph.getBoxScale();
+        g.translate = toVec2(glyph.getBoxTranslate());
+        msdfgen::Range range = glyph.getBoxRange();
+        g.mapScale = 1/(range.upper-range.lower);
+        g.mapTranslate = -range.lower;
+        g.zeroValue = range.lower != range.upper ? float(range.lower/(range.lower-range.upper)) : .5f;
+        glyph.getBoxRect(g.atlasX, g.atlasY, g.w, g.h);
+        g.pixelStart = pixels;
+        g.tileStart = tiles;
+        g.contourStart = (int) contours.size();
+        for (const msdfgen::Contour &contour : shape.contours) {
+            int n = (int) contour.edges.size();
+            Contour c = { (int) edges.size(), (int) edges.size()+n, contour.winding() };
+            // The CPU version starts with the last edge. The order matters if two edges are equally distant.
+            for (int i = 0; i < n; ++i)
+                addEdge(contour.edges[(i+n-2+n)%n], contour.edges[(i+n-1)%n], contour.edges[i]);
+            contours.push_back(c);
+        }
+        g.contourEnd = (int) contours.size();
+        edgeGlyphs.resize(edges.size(), (int) glyphs.size());
+        pixels += g.w*g.h;
+        tiles += ((g.w+TILE_W-1)/TILE_W)*((g.h+TILE_H-1)/TILE_H);
+        glyphs.push_back(g);
+    }
+
+private:
+    void addEdge(const msdfgen::EdgeSegment *prev, const msdfgen::EdgeSegment *edge, const msdfgen::EdgeSegment *next) {
+        Edge e = { };
+        e.type = edge->type();
+        e.color = edge->color;
+        e.yMin = DBL_MAX, e.yMax = -DBL_MAX;
+        for (int i = 0; i <= e.type; ++i) {
+            e.p[i] = toVec2(edge->controlPoints()[i]);
+            e.yMin = std::min(e.yMin, e.p[i].y);
+            e.yMax = std::max(e.yMax, e.p[i].y);
+        }
+        msdfgen::Vector2 aDir = edge->direction(0), bDir = edge->direction(1);
+        e.aDir = toVec2(aDir.normalize());
+        e.bDir = toVec2(bDir.normalize());
+        e.aBisector = toVec2((prev->direction(1).normalize(true)+aDir.normalize(true)).normalize(true));
+        e.bBisector = toVec2((bDir.normalize(true)+next->direction(0).normalize(true)).normalize(true));
+        int commonColor = prev->color&edge->color;
+        e.flags = (!aDir ? EDGE_NO_A_DIR : 0)|(!bDir ? EDGE_NO_B_DIR : 0)|(!(commonColor&(commonColor-1)) ? EDGE_STARTS_WITH_CORNER : 0);
+        edges.push_back(e);
+    }
+};
+
+static int blockCount(int items, int blockSize) {
+    return (items+blockSize-1)/blockSize;
+}
+
+template <typename T, int N>
+class Generator {
+    DeviceArray<Glyph> glyphs;
+    DeviceArray<Contour> contours;
+    DeviceArray<Edge> edges;
+    DeviceArray<int> edgeGlyphs;
+    DeviceArray<float> field;
+    DeviceArray<signed char> match;
+    DeviceArray<unsigned char> stencil;
+    DeviceArray<int> ambiguous;
+
+public:
+    bool process(T *atlas, int atlasWidth, const FlatGlyphs &flat, const msdfgen::ErrorCorrectionConfig &ec, GPUGeneratorTimes &times) {
+        Clock::time_point clock = Clock::now();
+        if (!(glyphs.upload(flat.glyphs) && contours.upload(flat.contours) && edges.upload(flat.edges) && edgeGlyphs.upload(flat.edgeGlyphs)))
+            return false;
+        if (!(field.resize((size_t) N*flat.pixels) && match.resize(flat.pixels) && stencil.resize(flat.pixels) && ambiguous.resize(1)))
+            return false;
+        times.upload += msSince(clock);
+
+        Scene scene = { glyphs, contours, edges, (int) flat.glyphs.size(), field, match, stencil, ambiguous };
+        CHECK(cudaMemset(ambiguous, 0, sizeof(int)));
+        CHECK(cudaMemset(stencil, ec.mode == msdfgen::ErrorCorrectionConfig::EDGE_ONLY ? PROTECTED : 0, flat.pixels));
+
+        // Distances, split into short launches
+        for (size_t first = 0; first < flat.glyphs.size();) {
+            double work = 0;
+            size_t last = first;
+            do {
+                const Glyph &g = flat.glyphs[last++];
+                work += double(g.w)*g.h*(flat.contours[g.contourEnd-1].edgeEnd-flat.contours[g.contourStart].edgeStart);
+            } while (last < flat.glyphs.size() && work < MAX_LAUNCH_WORK);
+            int firstTile = flat.glyphs[first].tileStart;
+            int tileCount = (last < flat.glyphs.size() ? flat.glyphs[last].tileStart : flat.tiles)-firstTile;
+            Clock::time_point launchClock = Clock::now();
+            distanceKernel<N><<<blockCount(tileCount, TILES_PER_BLOCK), BLOCK_SIZE>>>(scene, firstTile, tileCount);
+            CHECK(cudaDeviceSynchronize());
+            times.longestLaunch = std::max(times.longestLaunch, msSince(launchClock));
+            ++times.launches;
+            first = last;
+        }
+
+        int blocks = blockCount(flat.tiles, TILES_PER_BLOCK);
+        int anyAmbiguous = 0;
+        CHECK(cudaMemcpy(&anyAmbiguous, ambiguous, sizeof(int), cudaMemcpyDeviceToHost));
+        if (anyAmbiguous)
+            ambiguousSignKernel<N><<<blocks, BLOCK_SIZE>>>(scene, flat.tiles);
+        if (ec.mode == msdfgen::ErrorCorrectionConfig::EDGE_PRIORITY) {
+            protectCornersKernel<<<blockCount((int) flat.edges.size(), 64), 64>>>(scene, edgeGlyphs, (int) flat.edges.size());
+            protectEdgesKernel<N><<<blocks, BLOCK_SIZE>>>(scene, flat.tiles);
+        }
+        outputKernel<T, N><<<blocks, BLOCK_SIZE>>>(scene, flat.tiles, atlas, atlasWidth, ec.mode != msdfgen::ErrorCorrectionConfig::DISABLED, ec.minDeviationRatio);
+        CHECK(cudaDeviceSynchronize());
+        times.kernels += msSince(clock);
+        return true;
+    }
+};
+
+}
+
+bool initializeGPU() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || !count)
+        return false;
+    // Allocating memory makes sure that the context exists
+    void *memory = nullptr;
+    if (gpu::failed(cudaMalloc(&memory, 4), "initialization"))
+        return false;
+    cudaFree(memory);
+    return true;
+}
+
+bool gpuGeneratorSupports(const GeneratorAttributes &attributes) {
+    return attributes.config.overlapSupport && attributes.scanlinePass;
+}
+
+template <typename T, int N>
+bool generateOnGPU(const msdfgen::BitmapSection<T, N> &output, const GlyphGeometry *glyphs, int count, const GeneratorAttributes &attributes, std::vector<int> &skipped, GPUGeneratorTimes *timesOutput) {
+    using namespace gpu;
+    GPUGeneratorTimes times = { };
+    Clock::time_point start = Clock::now(), clock = start;
+    if (!initializeGPU()) {
+        fputs("No usable GPU found.\n", stderr);
+        return false;
+    }
+    times.startup = msSince(clock);
+
+    size_t atlasSize = (size_t) N*output.width*output.height;
+    DeviceArray<T> atlas;
+    if (!atlas.resize(atlasSize))
+        return false;
+    CHECK(cudaMemset(atlas, 0, atlasSize*sizeof(T)));
+    Generator<T, N> generator;
+    times.upload += msSince(clock);
+
+    for (int i = 0; i < count;) {
+        FlatGlyphs flat;
+        for (; i < count && flat.pixels < MAX_BATCH_PIXELS; ++i) {
+            const GlyphGeometry &glyph = glyphs[i];
+            if (glyph.isWhitespace())
+                continue;
+            int l, b, w, h;
+            glyph.getBoxRect(l, b, w, h);
+            const msdfgen::Shape &shape = glyph.getShape();
+            if (
+                shape.contours.empty() || shape.contours.size() > MAX_CONTOURS || shape.getYAxisOrientation() != output.yOrientation ||
+                l < 0 || b < 0 || l+w > output.width || b+h > output.height
+            )
+                skipped.push_back(i);
+            else if (w > 0 && h > 0)
+                flat.add(glyph);
+        }
+        times.flatten += msSince(clock);
+        if (!flat.glyphs.empty() && !generator.process(atlas, output.width, flat, attributes.config.errorCorrection, times))
+            return false;
+        clock = Clock::now();
+    }
+
+    // The atlas must be stored without gaps (as in BitmapAtlasStorage)
+    CHECK(cudaMemcpy(output.pixels, atlas, atlasSize*sizeof(T), cudaMemcpyDeviceToHost));
+    times.download = msSince(clock);
+    times.total = msSince(start);
+    if (timesOutput)
+        *timesOutput = times;
+    return true;
+}
+
+template bool generateOnGPU(const msdfgen::BitmapSection<byte, 3> &, const GlyphGeometry *, int, const GeneratorAttributes &, std::vector<int> &, GPUGeneratorTimes *);
+template bool generateOnGPU(const msdfgen::BitmapSection<byte, 4> &, const GlyphGeometry *, int, const GeneratorAttributes &, std::vector<int> &, GPUGeneratorTimes *);
+template bool generateOnGPU(const msdfgen::BitmapSection<float, 3> &, const GlyphGeometry *, int, const GeneratorAttributes &, std::vector<int> &, GPUGeneratorTimes *);
+template bool generateOnGPU(const msdfgen::BitmapSection<float, 4> &, const GlyphGeometry *, int, const GeneratorAttributes &, std::vector<int> &, GPUGeneratorTimes *);
+
+}

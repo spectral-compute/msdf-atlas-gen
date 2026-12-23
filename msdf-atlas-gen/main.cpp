@@ -12,11 +12,15 @@
 #include <cmath>
 #include <cstring>
 #include <cassert>
+#include <chrono>
 #include <vector>
 #include <algorithm>
 #include <thread>
 
 #include "msdf-atlas-gen.h"
+#ifdef MSDF_ATLAS_USE_CUDA
+#include "gpu/gpu-generator.h"
+#endif
 
 using namespace msdf_atlas;
 
@@ -188,6 +192,14 @@ R"(
 R"(
   -seed <N>
       Sets the initial seed for the edge coloring heuristic.
+  -timing
+      Prints the duration of the atlas generation step.)"
+#ifdef MSDF_ATLAS_USE_CUDA
+R"(
+  -gpu
+      Generates the distance fields on the GPU. (msdf / mtsdf only))"
+#endif
+R"(
   -threads <N>
       Sets the number of threads for the parallel computation. (0 = auto)
 )";
@@ -341,6 +353,8 @@ struct Configuration {
     bool kerning;
     bool varFontPrintout;
     int threadCount;
+    bool gpu;
+    bool timing;
     const char *arteryFontFilename;
     const char *imageFilename;
     const char *jsonFilename;
@@ -349,13 +363,54 @@ struct Configuration {
     const char *shadronPreviewText;
 };
 
+template <typename T, int N>
+static bool exportAtlas(msdfgen::BitmapConstSection<T, N> bitmap, const std::vector<FontGeometry> &fonts, const Configuration &config);
+
+typedef std::chrono::steady_clock Clock;
+
+static double msSince(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now()-start).count();
+}
+
 template <typename T, typename S, int N, GeneratorFunction<S, N> GEN_FN>
 static bool makeAtlas(const std::vector<GlyphGeometry> &glyphs, const std::vector<FontGeometry> &fonts, const Configuration &config) {
+    Clock::time_point start = Clock::now();
     ImmediateAtlasGenerator<S, N, GEN_FN, BitmapAtlasStorage<T, N> > generator(config.width, config.height);
     generator.setAttributes(config.generatorAttributes);
     generator.setThreadCount(config.threadCount);
     generator.generate(glyphs.data(), glyphs.size());
-    msdfgen::BitmapConstSection<T, N> bitmap = (msdfgen::BitmapConstSection<T, N>) generator.atlasStorage();
+    if (config.timing)
+        fprintf(stderr, "TIMING generate_ms=%.3f\n", msSince(start));
+    return exportAtlas<T, N>((msdfgen::BitmapConstSection<T, N>) generator.atlasStorage(), fonts, config);
+}
+
+#ifdef MSDF_ATLAS_USE_CUDA
+template <typename T, int N, GeneratorFunction<float, N> GEN_FN>
+static bool makeAtlasGPU(const std::vector<GlyphGeometry> &glyphs, const std::vector<FontGeometry> &fonts, const Configuration &config) {
+    Clock::time_point start = Clock::now();
+    msdfgen::Bitmap<T, N> atlas(config.width, config.height);
+    std::vector<int> skipped;
+    GPUGeneratorTimes times;
+    if (!generateOnGPU<T, N>(atlas, glyphs.data(), glyphs.size(), config.generatorAttributes, skipped, &times))
+        return false;
+    BitmapAtlasStorage<T, N> storage((msdfgen::Bitmap<T, N> &&) atlas);
+    // Glyphs not supported by the GPU version
+    for (int i : skipped) {
+        int l, b, w, h;
+        glyphs[i].getBoxRect(l, b, w, h);
+        msdfgen::Bitmap<float, N> glyphBitmap(w, h);
+        GEN_FN(glyphBitmap, glyphs[i], config.generatorAttributes);
+        storage.put(l, b, msdfgen::BitmapConstSection<float, N>(glyphBitmap));
+    }
+    if (config.timing)
+        fprintf(stderr, "TIMING generate_ms=%.3f gpu_startup_ms=%.3f flatten_ms=%.3f upload_ms=%.3f kernels_ms=%.3f download_ms=%.3f launches=%d longest_launch_ms=%.3f cpu_glyphs=%d\n",
+            msSince(start), times.startup, times.flatten, times.upload, times.kernels, times.download, times.launches, times.longestLaunch, (int) skipped.size());
+    return exportAtlas<T, N>((msdfgen::BitmapConstSection<T, N>) storage, fonts, config);
+}
+#endif
+
+template <typename T, int N>
+static bool exportAtlas(msdfgen::BitmapConstSection<T, N> bitmap, const std::vector<FontGeometry> &fonts, const Configuration &config) {
     bitmap.reorient(config.yDirection);
 
     bool success = true;
@@ -930,6 +985,16 @@ int main(int argc, const char *const *argv) {
             config.threadCount = (int) tc;
             continue;
         }
+        #ifdef MSDF_ATLAS_USE_CUDA
+        ARG_CASE("-gpu", 0) {
+            config.gpu = true;
+            continue;
+        }
+        #endif
+        ARG_CASE("-timing", 0) {
+            config.timing = true;
+            continue;
+        }
         ARG_CASE("-version", 0) {
             puts(versionText);
             return 0;
@@ -1391,6 +1456,18 @@ int main(int argc, const char *const *argv) {
         }
 
         bool success = false;
+        #ifdef MSDF_ATLAS_USE_CUDA
+        if (config.gpu && !((config.imageType == ImageType::MSDF || config.imageType == ImageType::MTSDF) && gpuGeneratorSupports(config.generatorAttributes))) {
+            fputs("The GPU generator only supports the msdf and mtsdf types with overlap support and scanline pass, using the CPU instead.\n", stderr);
+            config.gpu = false;
+        }
+        if (config.gpu) {
+            if (config.imageType == ImageType::MSDF)
+                success = floatingPointFormat ? makeAtlasGPU<float, 3, msdfGenerator>(glyphs, fonts, config) : makeAtlasGPU<byte, 3, msdfGenerator>(glyphs, fonts, config);
+            else
+                success = floatingPointFormat ? makeAtlasGPU<float, 4, mtsdfGenerator>(glyphs, fonts, config) : makeAtlasGPU<byte, 4, mtsdfGenerator>(glyphs, fonts, config);
+        } else
+        #endif
         switch (config.imageType) {
             case ImageType::HARD_MASK:
                 if (floatingPointFormat)
