@@ -161,6 +161,19 @@ DEV float segmentDistance(float px, float py, float ax, float ay, float bx, floa
     return sqrtf(x*x+y*y);
 }
 
+/// Returns true if the whole edge is certainly further from the point than the limit
+DEV bool isFurtherThan(const EdgeBounds &b, float px, float py, float limit) {
+    if (segmentDistance(px, py, b.ax, b.ay, b.bx, b.by)-b.deviation > limit)
+        return true;
+    if (b.type == 1)
+        return false;
+    float d = fminf(
+        fminf(segmentDistance(px, py, b.ax, b.ay, b.x[0], b.y[0]), segmentDistance(px, py, b.x[0], b.y[0], b.x[1], b.y[1])),
+        fminf(segmentDistance(px, py, b.x[1], b.y[1], b.x[2], b.y[2]), segmentDistance(px, py, b.x[2], b.y[2], b.bx, b.by))
+    );
+    return d-b.partDeviation > limit;
+}
+
 DEV Vec2 startDirection(const Edge &e) {
     Vec2 d = e.p[1]-e.p[0];
     if (e.type > 1 && !d.x && !d.y)
@@ -520,13 +533,14 @@ struct Selector {
         addPerpendicularB(e, p, fabs(distance.distance));
     }
 
-    /// Adds all edges of a contour. Has the same result as MultiDistanceSelector::addEdge for each edge, but only computes the (expensive) exact distances to edges that can affect the result.
-    DEV void addContour(const Edge *edges, const EdgeBounds *bounds, int start, int end, Vec2 p, float tolerance) {
+    /// Adds the edges of a contour that are in the list between start and end. Has the same result as MultiDistanceSelector::addEdge for each edge, but only computes the (expensive) exact distances to edges that can affect the result.
+    DEV void addContour(const Edge *edges, const EdgeBounds *bounds, const unsigned short *list, int start, int end, Vec2 p, float tolerance) {
         float px = float(p.x), py = float(p.y);
         // For each channel, find the edge that is probably the nearest one and compute its exact distance, which is an upper bound.
         float nearest[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
         int nearestEdge[3] = { -1, -1, -1 };
-        for (int e = start; e < end; ++e) {
+        for (int i = start; i < end; ++i) {
+            int e = list[i];
             const EdgeBounds &b = bounds[e];
             float d = segmentDistance(px, py, b.ax, b.ay, b.bx, b.by)+.5f*b.deviation;
             for (int i = 0; i < 3; ++i)
@@ -538,7 +552,8 @@ struct Selector {
             if (nearestEdge[i] >= 0 && !(i > 0 && nearestEdge[i] == nearestEdge[0]) && !(i > 1 && nearestEdge[i] == nearestEdge[1]))
                 addExact(edges, nearestEdge[i], p, limit, tolerance);
 
-        for (int e = start; e < end; ++e) {
+        for (int i = start; i < end; ++i) {
+            int e = list[i];
             if (e == nearestEdge[0] || e == nearestEdge[1] || e == nearestEdge[2])
                 continue;
             const EdgeBounds &b = bounds[e];
@@ -547,15 +562,7 @@ struct Selector {
                 if (b.color>>i&1)
                     edgeLimit = fmaxf(edgeLimit, limit[i]);
             edgeLimit += tolerance;
-            bool tooFar = segmentDistance(px, py, b.ax, b.ay, b.bx, b.by)-b.deviation > edgeLimit+2*tolerance;
-            if (!tooFar && b.type > 1) {
-                float d = fminf(
-                    fminf(segmentDistance(px, py, b.ax, b.ay, b.x[0], b.y[0]), segmentDistance(px, py, b.x[0], b.y[0], b.x[1], b.y[1])),
-                    fminf(segmentDistance(px, py, b.x[1], b.y[1], b.x[2], b.y[2]), segmentDistance(px, py, b.x[2], b.y[2], b.bx, b.by))
-                );
-                tooFar = d-b.partDeviation > edgeLimit+2*tolerance;
-            }
-            if (!tooFar) {
+            if (!isFurtherThan(b, px, py, edgeLimit+2*tolerance)) {
                 addExact(edges, e, p, limit, tolerance);
                 continue;
             }

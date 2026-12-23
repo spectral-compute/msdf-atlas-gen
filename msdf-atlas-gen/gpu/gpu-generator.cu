@@ -22,6 +22,8 @@ namespace gpu {
 
 /// Glyphs with more contours than this are left to the CPU
 #define MAX_CONTOURS 96
+/// ... or more edges than this
+#define MAX_EDGES 1024
 /// Maximum number of pixels in GPU memory at once
 #define MAX_BATCH_PIXELS (128<<20)
 /// Maximum number of pixel-edge pairs per launch of the distance kernel, keeps each launch short
@@ -46,6 +48,8 @@ struct Pixel {
     int glyph;
     int x, y;
     int index;
+    /// Position within the glyph of the center of the tile
+    float tileX, tileY;
 };
 
 /// Finds the pixel assigned to the current thread. Returns false if there is none.
@@ -69,22 +73,106 @@ static DEV bool locatePixel(Pixel &pixel, const Scene &scene, int firstTile, int
     pixel.glyph = lo;
     pixel.x = tile%tilesPerRow*TILE_W+lane%TILE_W;
     pixel.y = tile/tilesPerRow*TILE_H+lane/TILE_W;
+    pixel.tileX = tile%tilesPerRow*TILE_W+.5f*TILE_W;
+    pixel.tileY = tile/tilesPerRow*TILE_H+.5f*TILE_H;
     pixel.index = g.pixelStart+pixel.y*g.w+pixel.x;
     return pixel.x < g.w && pixel.y < g.h;
 }
 
+/// The edges that can affect any pixel of a tile
+struct TileEdges {
+    /// Indices of edges (within the glyph) for the distance computation, grouped by contour
+    unsigned short distance[MAX_EDGES];
+    unsigned short contourStart[MAX_CONTOURS+1];
+    /// Indices of edges that may be crossed to the left of a pixel
+    unsigned short winding[MAX_EDGES];
+    unsigned short windingCount;
+};
+
+static DEV float warpMin(float x) {
+    for (int i = TILE_SIZE/2; i; i >>= 1)
+        x = fminf(x, __shfl_xor_sync(0xffffffffu, x, i));
+    return x;
+}
+
+/// Appends index to list for each thread where condition is true, keeping the order. Returns the new length of the list.
+static DEV int warpAppend(unsigned short *list, int length, int index, bool condition) {
+    unsigned mask = __ballot_sync(0xffffffffu, condition);
+    int lane = threadIdx.x%TILE_SIZE;
+    if (condition)
+        list[length+__popc(mask&((1u<<lane)-1))] = (unsigned short) index;
+    return length+__popc(mask);
+}
+
+/// Finds the edges that can affect any pixel of the tile. The threads of the tile divide the edges between them.
+static DEV void cullEdges(TileEdges &tile, const Scene &scene, const Glyph &g, const Pixel &pixel) {
+    float scale = float(1/fabs(g.scale));
+    float px = float(pixel.tileX/g.scale-g.translate.x), py = float(pixel.tileY/g.scale-g.translate.y);
+    float halfW = .5f*(TILE_W-1)*scale+g.tolerance, halfH = .5f*(TILE_H-1)*scale+g.tolerance;
+    float radius = sqrtf(halfW*halfW+halfH*halfH)+g.tolerance;
+    int lane = threadIdx.x%TILE_SIZE;
+    int distanceCount = 0, windingCount = 0;
+    int glyphEdges = scene.contours[g.contourStart].edgeStart;
+    for (int i = g.contourStart; i < g.contourEnd; ++i) {
+        int start = scene.contours[i].edgeStart, end = scene.contours[i].edgeEnd;
+        // Upper bounds for the distance to the nearest edge of each channel from anywhere in the tile
+        float limit[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+        for (int e = start+lane; e < end; e += TILE_SIZE) {
+            const EdgeBounds &b = scene.bounds[e];
+            float d = segmentDistance(px, py, b.ax, b.ay, b.bx, b.by)+b.deviation+radius;
+            for (int j = 0; j < 3; ++j)
+                if (b.color>>j&1)
+                    limit[j] = fminf(limit[j], d);
+        }
+        for (int j = 0; j < 3; ++j)
+            limit[j] = warpMin(limit[j]);
+
+        tile.contourStart[i-g.contourStart] = (unsigned short) distanceCount;
+        for (int first = start; first < end; first += TILE_SIZE) {
+            int e = first+lane;
+            bool nearby = false, crossed = false;
+            if (e < end) {
+                const EdgeBounds &b = scene.bounds[e];
+                float edgeLimit = -1.f;
+                for (int j = 0; j < 3; ++j)
+                    if (b.color>>j&1)
+                        edgeLimit = fmaxf(edgeLimit, limit[j]);
+                edgeLimit += radius+4*g.tolerance;
+                nearby = !isFurtherThan(b, px, py, edgeLimit);
+                if (!nearby) {
+                    // The extensions of the edge beyond its end points may still be close enough
+                    float ax = px-b.ax, ay = py-b.ay, bx = px-b.bx, by = py-b.by;
+                    nearby = (
+                        fabsf(ax*b.aDirY-ay*b.aDirX) <= edgeLimit && ax*b.aBisectorX+ay*b.aBisectorY >= -radius && ax*b.aDirX+ay*b.aDirY <= radius
+                    ) || (
+                        fabsf(bx*b.bDirY-by*b.bDirX) <= edgeLimit && bx*b.bBisectorX+by*b.bBisectorY <= radius && bx*b.bDirX+by*b.bDirY >= -radius
+                    );
+                }
+                crossed = !(py+halfH < b.yMin || py-halfH > b.yMax || px+halfW < b.xMin);
+            }
+            distanceCount = warpAppend(tile.distance, distanceCount, e-glyphEdges, nearby);
+            windingCount = warpAppend(tile.winding, windingCount, e-glyphEdges, crossed);
+        }
+    }
+    tile.contourStart[g.contourEnd-g.contourStart] = (unsigned short) distanceCount;
+    tile.windingCount = (unsigned short) windingCount;
+    __syncthreads();
+}
+
 /// OverlappingContourCombiner
-static DEV MultiDistance overlappingDistance(const Scene &scene, const Glyph &g, Vec2 p, double &trueDistance) {
+static DEV MultiDistance overlappingDistance(const Scene &scene, const TileEdges &tile, const Glyph &g, Vec2 p, double &trueDistance) {
     MultiDistance contourDistances[MAX_CONTOURS];
     Selector shape, inner, outer;
     shape.reset(), inner.reset(), outer.reset();
     int contourCount = g.contourEnd-g.contourStart;
     const Contour *contours = scene.contours+g.contourStart;
+    int firstEdge = contours[0].edgeStart;
+    const Edge *edges = scene.edges+firstEdge;
     for (int i = 0; i < contourCount; ++i) {
         Selector selector;
         selector.reset();
-        selector.addContour(scene.edges, scene.bounds, contours[i].edgeStart, contours[i].edgeEnd, p, g.tolerance);
-        MultiDistance d = selector.distance(scene.edges, p);
+        selector.addContour(edges, scene.bounds+firstEdge, tile.distance, tile.contourStart[i], tile.contourStart[i+1], p, g.tolerance);
+        MultiDistance d = selector.distance(edges, p);
         contourDistances[i] = d;
         shape.merge(selector);
         if (contours[i].winding > 0 && d.resolve() >= 0)
@@ -94,9 +182,9 @@ static DEV MultiDistance overlappingDistance(const Scene &scene, const Glyph &g,
     }
     trueDistance = shape.trueDistance();
 
-    MultiDistance shapeDistance = shape.distance(scene.edges, p);
-    MultiDistance innerDistance = inner.distance(scene.edges, p);
-    MultiDistance outerDistance = outer.distance(scene.edges, p);
+    MultiDistance shapeDistance = shape.distance(edges, p);
+    MultiDistance innerDistance = inner.distance(edges, p);
+    MultiDistance outerDistance = outer.distance(edges, p);
     double innerScalar = innerDistance.resolve(), outerScalar = outerDistance.resolve();
     MultiDistance distance;
     double scalar;
@@ -135,14 +223,19 @@ static DEV MultiDistance overlappingDistance(const Scene &scene, const Glyph &g,
 /// Computes the distance field and corrects its signs (generateDistanceField, multiDistanceSignCorrection)
 template <int N>
 __global__ void distanceKernel(Scene scene, int firstTile, int tileCount) {
-    Pixel pixel;
-    if (!locatePixel(pixel, scene, firstTile, tileCount))
+    __shared__ TileEdges tile;
+    if (blockIdx.x >= tileCount)
         return;
+    Pixel pixel;
+    bool isInside = locatePixel(pixel, scene, firstTile, tileCount);
     const Glyph &g = scene.glyphs[pixel.glyph];
+    cullEdges(tile, scene, g, pixel);
+    if (!isInside)
+        return;
     Vec2 p = { (pixel.x+.5)/g.scale-g.translate.x, (pixel.y+.5)/g.scale-g.translate.y };
 
     double trueDistance;
-    MultiDistance d = overlappingDistance(scene, g, p, trueDistance);
+    MultiDistance d = overlappingDistance(scene, tile, g, p, trueDistance);
     float v[4] = {
         float(g.mapScale*(d.r+g.mapTranslate)),
         float(g.mapScale*(d.g+g.mapTranslate)),
@@ -152,9 +245,13 @@ __global__ void distanceKernel(Scene scene, int firstTile, int tileCount) {
 
     int winding = 0;
     float px = float(p.x), py = float(p.y);
-    for (int e = scene.contours[g.contourStart].edgeStart; e < scene.contours[g.contourEnd-1].edgeEnd; ++e)
-        if (!(py < scene.bounds[e].yMin-g.tolerance || py > scene.bounds[e].yMax+g.tolerance || px < scene.bounds[e].xMin-g.tolerance))
+    int firstEdge = scene.contours[g.contourStart].edgeStart;
+    for (int i = 0; i < tile.windingCount; ++i) {
+        int e = firstEdge+tile.winding[i];
+        const EdgeBounds &b = scene.bounds[e];
+        if (!(py < b.yMin-g.tolerance || py > b.yMax+g.tolerance || px < b.xMin-g.tolerance))
             winding += windingContribution(scene.edges[e], p);
+    }
     bool fill = winding != 0;
     float doubleZero = g.zeroValue+g.zeroValue;
     float m = median(v[0], v[1], v[2]);
@@ -706,7 +803,7 @@ static void nextBatch(gpu::FlatGlyphs &flat, int &next, const msdfgen::BitmapSec
         glyph.getBoxRect(l, b, w, h);
         const msdfgen::Shape &shape = glyph.getShape();
         if (
-            !shape.edgeCount() || shape.contours.size() > MAX_CONTOURS || shape.getYAxisOrientation() != output.yOrientation ||
+            !shape.edgeCount() || shape.contours.size() > MAX_CONTOURS || shape.edgeCount() > MAX_EDGES || shape.getYAxisOrientation() != output.yOrientation ||
             l < 0 || b < 0 || l+w > output.width || b+h > output.height
         )
             skipped.push_back(next);
