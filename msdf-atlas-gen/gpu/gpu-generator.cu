@@ -284,6 +284,9 @@ struct Classifier {
 #define ARTIFACT_T_EPSILON .01
 
 static DEV bool hasLinearArtifactInner(const Classifier &classifier, float am, float bm, const float *a, const float *b, float dA, float dB) {
+    // No solution between 0 and 1 (exclusive) unless the signs differ
+    if (!((dA > 0 && dB < 0) || (dA < 0 && dB > 0)))
+        return false;
     double t = (double) dA/(dA-dB);
     if (t > ARTIFACT_T_EPSILON && t < 1-ARTIFACT_T_EPSILON) {
         float xm = median(mixf(a[0], b[0], t), mixf(a[1], b[1], t), mixf(a[2], b[2], t));
@@ -306,6 +309,9 @@ static DEV float interpolatedMedian(const float *a, const float *l, const float 
 }
 
 static DEV bool hasDiagonalArtifactInner(const Classifier &classifier, float am, float dm, const float *a, const float *l, const float *q, float dA, float dBC, float dD, double tEx0, double tEx1) {
+    // The equation as a Bezier curve has control points dA, dBC/2, dD - if none of them has the opposite sign, there is no solution between 0 and 1 (exclusive)
+    if ((dA >= 0 && dBC >= 0 && dD >= 0) || (dA <= 0 && dBC <= 0 && dD <= 0))
+        return false;
     double t[2];
     int solutions = solveQuadratic(t, dD-dBC+dA, dBC-dA-dA, dA);
     for (int i = 0; i < solutions; ++i) {
