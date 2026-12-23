@@ -23,9 +23,9 @@ bool gpuGeneratorSupports(const GeneratorAttributes &attributes);
 /**
  * GPU equivalent of msdfGenerator (N = 3) and mtsdfGenerator (N = 4) for a whole set of glyphs, which writes
  * the results directly into the atlas (output). Glyphs that the GPU version cannot process are left out
- * and their indices are added to skipped. Returns false if a GPU error occurred.
+ * and their indices are added to skipped. threadCount is the number of CPU threads used to prepare the data. Returns false if a GPU error occurred.
  */
 template <typename T, int N>
-bool generateOnGPU(const msdfgen::BitmapSection<T, N> &output, const GlyphGeometry *glyphs, int count, const GeneratorAttributes &attributes, std::vector<int> &skipped, GPUGeneratorTimes *times = nullptr);
+bool generateOnGPU(const msdfgen::BitmapSection<T, N> &output, const GlyphGeometry *glyphs, int count, const GeneratorAttributes &attributes, int threadCount, std::vector<int> &skipped, GPUGeneratorTimes *times = nullptr);
 
 }

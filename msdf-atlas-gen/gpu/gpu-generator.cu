@@ -1,4 +1,7 @@
 
+#include <future>
+#include <memory>
+#include "../Workload.h"
 #include "gpu-generator.h"
 
 #include <algorithm>
@@ -148,8 +151,10 @@ __global__ void distanceKernel(Scene scene, int firstTile, int tileCount) {
     };
 
     int winding = 0;
+    float px = float(p.x), py = float(p.y);
     for (int e = scene.contours[g.contourStart].edgeStart; e < scene.contours[g.contourEnd-1].edgeEnd; ++e)
-        winding += windingContribution(scene.edges[e], p);
+        if (!(py < scene.bounds[e].yMin-g.tolerance || py > scene.bounds[e].yMax+g.tolerance || px < scene.bounds[e].xMin-g.tolerance))
+            winding += windingContribution(scene.edges[e], p);
     bool fill = winding != 0;
     float doubleZero = g.zeroValue+g.zeroValue;
     float m = median(v[0], v[1], v[2]);
@@ -308,7 +313,7 @@ static DEV float interpolatedMedian(const float *a, const float *l, const float 
     return float(median(t*(t*q[0]+l[0])+a[0], t*(t*q[1]+l[1])+a[1], t*(t*q[2]+l[2])+a[2]));
 }
 
-static DEV bool hasDiagonalArtifactInner(const Classifier &classifier, float am, float dm, const float *a, const float *l, const float *q, float dA, float dBC, float dD, double tEx0, double tEx1) {
+static DEV bool hasDiagonalArtifactInner(const Classifier &classifier, float am, float dm, const float *a, const float *l, const float *q, float dA, float dBC, float dD, int ex0, int ex1) {
     // The equation as a Bezier curve has control points dA, dBC/2, dD - if none of them has the opposite sign, there is no solution between 0 and 1 (exclusive)
     if ((dA >= 0 && dBC >= 0 && dD >= 0) || (dA <= 0 && dBC <= 0 && dD <= 0))
         return false;
@@ -320,7 +325,8 @@ static DEV bool hasDiagonalArtifactInner(const Classifier &classifier, float am,
             if (classifier.rangeTest(0, 1, t[i], am, dm, xm))
                 return true;
             for (int j = 0; j < 2; ++j) {
-                double tEx = j ? tEx1 : tEx0;
+                int ex = j ? ex1 : ex0;
+                double tEx = -.5*l[ex]/q[ex];
                 if (tEx > 0 && tEx < 1) {
                     float em = interpolatedMedian(a, l, q, tEx);
                     if (tEx > t[i] ? classifier.rangeTest(0, tEx, t[i], am, em, xm) : classifier.rangeTest(tEx, 1, t[i], em, dm, xm))
@@ -337,17 +343,15 @@ static DEV bool hasDiagonalArtifact(const Classifier &classifier, float am, cons
     if (!(fabsf(am-.5f) >= fabsf(dm-.5f)))
         return false;
     float l[3], q[3];
-    double tEx[3];
     for (int i = 0; i < 3; ++i) {
         float abc = a[i]-b[i]-c[i];
         l[i] = -a[i]-abc;
         q[i] = d[i]+abc;
-        tEx[i] = -.5*l[i]/q[i];
     }
     return (
-        hasDiagonalArtifactInner(classifier, am, dm, a, l, q, a[1]-a[0], b[1]-b[0]+c[1]-c[0], d[1]-d[0], tEx[0], tEx[1]) ||
-        hasDiagonalArtifactInner(classifier, am, dm, a, l, q, a[2]-a[1], b[2]-b[1]+c[2]-c[1], d[2]-d[1], tEx[1], tEx[2]) ||
-        hasDiagonalArtifactInner(classifier, am, dm, a, l, q, a[0]-a[2], b[0]-b[2]+c[0]-c[2], d[0]-d[2], tEx[2], tEx[0])
+        hasDiagonalArtifactInner(classifier, am, dm, a, l, q, a[1]-a[0], b[1]-b[0]+c[1]-c[0], d[1]-d[0], 0, 1) ||
+        hasDiagonalArtifactInner(classifier, am, dm, a, l, q, a[2]-a[1], b[2]-b[1]+c[2]-c[1], d[2]-d[1], 1, 2) ||
+        hasDiagonalArtifactInner(classifier, am, dm, a, l, q, a[0]-a[2], b[0]-b[2]+c[0]-c[2], d[0]-d[2], 2, 0)
     );
 }
 
@@ -437,66 +441,111 @@ public:
         }
         return true;
     }
-    bool upload(const std::vector<T> &src) {
+    template <typename Array>
+    bool upload(const Array &src) {
         if (!resize(src.size()))
             return false;
-        CHECK(cudaMemcpy(data, src.data(), src.size()*sizeof(T), cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(data, &src[0], src.size()*sizeof(T), cudaMemcpyHostToDevice));
         return true;
     }
 };
+
+static int blockCount(int items, int blockSize) {
+    return (items+blockSize-1)/blockSize;
+}
 
 static Vec2 toVec2(const msdfgen::Vector2 &v) {
     return Vec2 { v.x, v.y };
 }
 
+/// Array whose elements are left uninitialized until they are filled in by several threads
+template <typename T>
+struct HostArray {
+    std::unique_ptr<T[]> data;
+    size_t length = 0;
+    void allocate(size_t n) { data.reset(new T[n]), length = n; }
+    size_t size() const { return length; }
+    T &operator[](size_t i) { return data[i]; }
+    const T &operator[](size_t i) const { return data[i]; }
+};
+
 /// The glyphs of one batch in the form of plain arrays
 struct FlatGlyphs {
     std::vector<Glyph> glyphs;
-    std::vector<Contour> contours;
-    std::vector<Edge> edges;
-    std::vector<EdgeBounds> bounds;
-    std::vector<int> edgeGlyphs;
+    HostArray<Contour> contours;
+    HostArray<Edge> edges;
+    HostArray<EdgeBounds> bounds;
+    HostArray<int> edgeGlyphs;
     int pixels = 0, tiles = 0;
 
+    /// Reserves space for the glyph, which is filled in by finish
     void add(const GlyphGeometry &glyph) {
-        const msdfgen::Shape &shape = glyph.getShape();
         Glyph g = { };
+        glyph.getBoxRect(g.atlasX, g.atlasY, g.w, g.h);
+        g.pixelStart = pixels;
+        g.tileStart = tiles;
+        g.contourStart = contourCount;
+        contourCount += (int) glyph.getShape().contours.size();
+        g.contourEnd = contourCount;
+        pixels += g.w*g.h;
+        tiles += ((g.w+TILE_W-1)/TILE_W)*((g.h+TILE_H-1)/TILE_H);
+        glyphs.push_back(g);
+        sources.push_back(&glyph);
+        edgeStarts.push_back(edgeCount);
+        edgeCount += glyph.getShape().edgeCount();
+    }
+
+    /// Fills in the data of all added glyphs
+    void finish(int threadCount) {
+        contours.allocate(contourCount);
+        edges.allocate(edgeCount);
+        bounds.allocate(edgeCount);
+        edgeGlyphs.allocate(edgeCount);
+        const int chunkSize = 32;
+        Workload([this](int chunk, int) -> bool {
+            for (int i = chunkSize*chunk; i < std::min(chunkSize*(chunk+1), (int) glyphs.size()); ++i)
+                fill(i);
+            return true;
+        }, blockCount((int) glyphs.size(), chunkSize)).finish(threadCount);
+    }
+
+private:
+    std::vector<const GlyphGeometry *> sources;
+    std::vector<int> edgeStarts;
+    int contourCount = 0, edgeCount = 0;
+
+    void fill(int index) {
+        const GlyphGeometry &glyph = *sources[index];
+        const msdfgen::Shape &shape = glyph.getShape();
+        Glyph &g = glyphs[index];
         g.scale = glyph.getBoxScale();
         g.translate = toVec2(glyph.getBoxTranslate());
         msdfgen::Range range = glyph.getBoxRange();
         g.mapScale = 1/(range.upper-range.lower);
         g.mapTranslate = -range.lower;
         g.zeroValue = range.lower != range.upper ? float(range.lower/(range.lower-range.upper)) : .5f;
-        glyph.getBoxRect(g.atlasX, g.atlasY, g.w, g.h);
-        g.pixelStart = pixels;
-        g.tileStart = tiles;
-        g.contourStart = (int) contours.size();
+        int contourIndex = g.contourStart, edgeStart = edgeStarts[index], edgeEnd = edgeStart;
         for (const msdfgen::Contour &contour : shape.contours) {
             int n = (int) contour.edges.size();
-            Contour c = { (int) edges.size(), (int) edges.size()+n, contour.winding() };
+            contours[contourIndex++] = Contour { edgeEnd, edgeEnd+n, contour.winding() };
             // The CPU version starts with the last edge. The order matters if two edges are equally distant.
             for (int i = 0; i < n; ++i)
-                addEdge(contour.edges[(i+n-2+n)%n], contour.edges[(i+n-1)%n], contour.edges[i]);
-            contours.push_back(c);
+                fillEdge(edgeEnd++, contour.edges[(i+n-2+n)%n], contour.edges[(i+n-1)%n], contour.edges[i]);
         }
-        g.contourEnd = (int) contours.size();
-        edgeGlyphs.resize(edges.size(), (int) glyphs.size());
         // Everything is computed from coordinates no larger than this, each with a relative error of around 1e-7
         double maxCoord = std::max(
             std::max(fabs(g.translate.x), fabs(g.w/g.scale-g.translate.x)),
             std::max(fabs(g.translate.y), fabs(g.h/g.scale-g.translate.y))
         );
-        for (size_t i = contours[g.contourStart].edgeStart; i < edges.size(); ++i)
+        for (int i = edgeStart; i < edgeEnd; ++i) {
+            edgeGlyphs[i] = index;
             for (int j = 0; j <= edges[i].type; ++j)
                 maxCoord = std::max(maxCoord, std::max(fabs(edges[i].p[j].x), fabs(edges[i].p[j].y)));
+        }
         g.tolerance = float(4e-6*maxCoord);
-        pixels += g.w*g.h;
-        tiles += ((g.w+TILE_W-1)/TILE_W)*((g.h+TILE_H-1)/TILE_H);
-        glyphs.push_back(g);
     }
 
-private:
-    void addEdge(const msdfgen::EdgeSegment *prev, const msdfgen::EdgeSegment *edge, const msdfgen::EdgeSegment *next) {
+    void fillEdge(int index, const msdfgen::EdgeSegment *prev, const msdfgen::EdgeSegment *edge, const msdfgen::EdgeSegment *next) {
         Edge e = { };
         e.type = edge->type();
         e.color = edge->color;
@@ -513,7 +562,7 @@ private:
         e.bBisector = toVec2((bDir.normalize(true)+next->direction(0).normalize(true)).normalize(true));
         int commonColor = prev->color&edge->color;
         e.flags = (!aDir ? EDGE_NO_A_DIR : 0)|(!bDir ? EDGE_NO_B_DIR : 0)|(!(commonColor&(commonColor-1)) ? EDGE_STARTS_WITH_CORNER : 0);
-        edges.push_back(e);
+        edges[index] = e;
 
         EdgeBounds b = { };
         b.ax = float(e.p[0].x), b.ay = float(e.p[0].y);
@@ -540,7 +589,11 @@ private:
         b.aBisectorX = float(e.aBisector.x), b.aBisectorY = float(e.aBisector.y);
         b.bBisectorX = float(e.bBisector.x), b.bBisectorY = float(e.bBisector.y);
         b.color = e.color;
-        bounds.push_back(b);
+        b.yMin = float(e.yMin), b.yMax = float(e.yMax);
+        b.xMin = float(e.p[0].x);
+        for (int i = 1; i <= e.type; ++i)
+            b.xMin = std::min(b.xMin, float(e.p[i].x));
+        bounds[index] = b;
     }
 
     /// Polar form of a cubic curve: blossom(t, t, t) is the point at t, blossom(s, s, t) and blossom(s, t, t) are the inner control points of the part between s and t.
@@ -563,10 +616,6 @@ private:
         return fabs(chord.signedDistance(point, param).distance);
     }
 };
-
-static int blockCount(int items, int blockSize) {
-    return (items+blockSize-1)/blockSize;
-}
 
 template <typename T, int N>
 class Generator {
@@ -645,12 +694,40 @@ bool gpuGeneratorSupports(const GeneratorAttributes &attributes) {
     return attributes.config.overlapSupport && attributes.scanlinePass;
 }
 
+/// Collects glyphs, starting with the one with index next, until the batch is full
 template <typename T, int N>
-bool generateOnGPU(const msdfgen::BitmapSection<T, N> &output, const GlyphGeometry *glyphs, int count, const GeneratorAttributes &attributes, std::vector<int> &skipped, GPUGeneratorTimes *timesOutput) {
+static void nextBatch(gpu::FlatGlyphs &flat, int &next, const msdfgen::BitmapSection<T, N> &output, const GlyphGeometry *glyphs, int count, int threadCount, std::vector<int> &skipped) {
+    flat = gpu::FlatGlyphs();
+    for (; next < count && flat.pixels < MAX_BATCH_PIXELS; ++next) {
+        const GlyphGeometry &glyph = glyphs[next];
+        if (glyph.isWhitespace())
+            continue;
+        int l, b, w, h;
+        glyph.getBoxRect(l, b, w, h);
+        const msdfgen::Shape &shape = glyph.getShape();
+        if (
+            !shape.edgeCount() || shape.contours.size() > MAX_CONTOURS || shape.getYAxisOrientation() != output.yOrientation ||
+            l < 0 || b < 0 || l+w > output.width || b+h > output.height
+        )
+            skipped.push_back(next);
+        else if (w > 0 && h > 0)
+            flat.add(glyph);
+    }
+    flat.finish(threadCount);
+}
+
+template <typename T, int N>
+bool generateOnGPU(const msdfgen::BitmapSection<T, N> &output, const GlyphGeometry *glyphs, int count, const GeneratorAttributes &attributes, int threadCount, std::vector<int> &skipped, GPUGeneratorTimes *timesOutput) {
     using namespace gpu;
     GPUGeneratorTimes times = { };
     Clock::time_point start = Clock::now(), clock = start;
-    if (!initializeGPU()) {
+    // Prepare the first batch while the GPU starts up
+    std::future<bool> initialization = std::async(std::launch::async, initializeGPU);
+    int next = 0;
+    FlatGlyphs flat;
+    nextBatch(flat, next, output, glyphs, count, threadCount, skipped);
+    times.flatten = msSince(clock);
+    if (!initialization.get()) {
         fputs("No usable GPU found.\n", stderr);
         return false;
     }
@@ -662,29 +739,14 @@ bool generateOnGPU(const msdfgen::BitmapSection<T, N> &output, const GlyphGeomet
         return false;
     CHECK(cudaMemset(atlas, 0, atlasSize*sizeof(T)));
     Generator<T, N> generator;
-    times.upload += msSince(clock);
+    times.upload = msSince(clock);
 
-    for (int i = 0; i < count;) {
-        FlatGlyphs flat;
-        for (; i < count && flat.pixels < MAX_BATCH_PIXELS; ++i) {
-            const GlyphGeometry &glyph = glyphs[i];
-            if (glyph.isWhitespace())
-                continue;
-            int l, b, w, h;
-            glyph.getBoxRect(l, b, w, h);
-            const msdfgen::Shape &shape = glyph.getShape();
-            if (
-                shape.contours.empty() || shape.contours.size() > MAX_CONTOURS || shape.getYAxisOrientation() != output.yOrientation ||
-                l < 0 || b < 0 || l+w > output.width || b+h > output.height
-            )
-                skipped.push_back(i);
-            else if (w > 0 && h > 0)
-                flat.add(glyph);
-        }
-        times.flatten += msSince(clock);
-        if (!flat.glyphs.empty() && !generator.process(atlas, output.width, flat, attributes.config.errorCorrection, times))
+    while (!flat.glyphs.empty()) {
+        if (!generator.process(atlas, output.width, flat, attributes.config.errorCorrection, times))
             return false;
         clock = Clock::now();
+        nextBatch(flat, next, output, glyphs, count, threadCount, skipped);
+        times.flatten += msSince(clock);
     }
 
     // The atlas must be stored without gaps (as in BitmapAtlasStorage)
@@ -696,9 +758,9 @@ bool generateOnGPU(const msdfgen::BitmapSection<T, N> &output, const GlyphGeomet
     return true;
 }
 
-template bool generateOnGPU(const msdfgen::BitmapSection<byte, 3> &, const GlyphGeometry *, int, const GeneratorAttributes &, std::vector<int> &, GPUGeneratorTimes *);
-template bool generateOnGPU(const msdfgen::BitmapSection<byte, 4> &, const GlyphGeometry *, int, const GeneratorAttributes &, std::vector<int> &, GPUGeneratorTimes *);
-template bool generateOnGPU(const msdfgen::BitmapSection<float, 3> &, const GlyphGeometry *, int, const GeneratorAttributes &, std::vector<int> &, GPUGeneratorTimes *);
-template bool generateOnGPU(const msdfgen::BitmapSection<float, 4> &, const GlyphGeometry *, int, const GeneratorAttributes &, std::vector<int> &, GPUGeneratorTimes *);
+template bool generateOnGPU(const msdfgen::BitmapSection<byte, 3> &, const GlyphGeometry *, int, const GeneratorAttributes &, int, std::vector<int> &, GPUGeneratorTimes *);
+template bool generateOnGPU(const msdfgen::BitmapSection<byte, 4> &, const GlyphGeometry *, int, const GeneratorAttributes &, int, std::vector<int> &, GPUGeneratorTimes *);
+template bool generateOnGPU(const msdfgen::BitmapSection<float, 3> &, const GlyphGeometry *, int, const GeneratorAttributes &, int, std::vector<int> &, GPUGeneratorTimes *);
+template bool generateOnGPU(const msdfgen::BitmapSection<float, 4> &, const GlyphGeometry *, int, const GeneratorAttributes &, int, std::vector<int> &, GPUGeneratorTimes *);
 
 }

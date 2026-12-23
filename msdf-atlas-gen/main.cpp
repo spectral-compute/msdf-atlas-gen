@@ -391,7 +391,7 @@ static bool makeAtlasGPU(const std::vector<GlyphGeometry> &glyphs, const std::ve
     msdfgen::Bitmap<T, N> atlas(config.width, config.height);
     std::vector<int> skipped;
     GPUGeneratorTimes times;
-    if (!generateOnGPU<T, N>(atlas, glyphs.data(), glyphs.size(), config.generatorAttributes, skipped, &times))
+    if (!generateOnGPU<T, N>(atlas, glyphs.data(), glyphs.size(), config.generatorAttributes, std::min(config.threadCount, 16), skipped, &times))
         return false;
     BitmapAtlasStorage<T, N> storage((msdfgen::Bitmap<T, N> &&) atlas);
     // Glyphs not supported by the GPU version

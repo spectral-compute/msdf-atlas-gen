@@ -45,6 +45,7 @@ struct EdgeBounds {
     float aDirX, aDirY, bDirX, bDirY;
     float aBisectorX, aBisectorY, bBisectorX, bBisectorY;
     int color;
+    float xMin, yMin, yMax;
 };
 
 struct Contour {
