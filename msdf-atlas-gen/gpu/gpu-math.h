@@ -33,6 +33,17 @@ enum {
     EDGE_STARTS_WITH_CORNER = 4
 };
 
+/// Single precision summary of an edge, used to find out which edges can be skipped
+struct EdgeBounds {
+    float ax, ay, bx, by;
+    float xMin, yMin, xMax, yMax;
+    float aDirX, aDirY, bDirX, bDirY;
+    float aBisectorX, aBisectorY, bBisectorX, bBisectorY;
+    int color;
+    /// Color channels of all edges which contain the start point (this one and the previous one)
+    int startColor;
+};
+
 struct Contour {
     int edgeStart, edgeEnd;
     int winding;
@@ -43,6 +54,8 @@ struct Glyph {
     Vec2 translate;
     double mapScale, mapTranslate;
     float zeroValue;
+    /// Upper bound of the error of the single precision distances
+    float tolerance;
     int contourStart, contourEnd;
     int atlasX, atlasY, w, h;
     int pixelStart;
@@ -436,28 +449,78 @@ struct Selector {
         c[0].reset(), c[1].reset(), c[2].reset();
     }
 
-    DEV void addEdge(const Edge *edges, int index, Vec2 p) {
-        const Edge &e = edges[index];
-        double param;
-        SignedDistance distance = signedDistance(e, p, param);
+    DEV void addPerpendicularDistance(int color, double distance) {
         for (int i = 0; i < 3; ++i)
-            if (e.color>>i&1)
-                c[i].addTrueDistance(index, distance, param);
+            if (color>>i&1)
+                c[i].addPerpendicularDistance(distance);
+    }
+
+    /// Adds all edges of a contour. Has the same result as MultiDistanceSelector::addEdge for each edge, but only computes the (expensive) exact distances to edges that can affect the result.
+    DEV void addContour(const Edge *edges, const EdgeBounds *bounds, int start, int end, Vec2 p, float tolerance) {
+        float px = float(p.x), py = float(p.y);
+        // For each channel, the distance to the nearest end point of an edge is an upper bound for the distance to the nearest edge.
+        float limit[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+        for (int e = start; e < end; ++e) {
+            float x = px-bounds[e].ax, y = py-bounds[e].ay;
+            float d = x*x+y*y;
+            for (int i = 0; i < 3; ++i)
+                if (bounds[e].startColor>>i&1)
+                    limit[i] = fminf(limit[i], d);
+        }
+        for (int i = 0; i < 3; ++i)
+            limit[i] = limit[i] < FLT_MAX ? sqrtf(limit[i])+tolerance : FLT_MAX;
+
+        for (int e = start; e < end; ++e) {
+            const EdgeBounds &b = bounds[e];
+            float edgeLimit = -1.f;
+            for (int i = 0; i < 3; ++i)
+                if (b.color>>i&1)
+                    edgeLimit = fmaxf(edgeLimit, limit[i]);
+            edgeLimit += tolerance;
+            float dx = fmaxf(fmaxf(b.xMin-px, px-b.xMax), 0.f);
+            float dy = fmaxf(fmaxf(b.yMin-py, py-b.yMax), 0.f);
+            if (sqrtf(dx*dx+dy*dy) > edgeLimit+2*tolerance) {
+                // The edge is too far away, but its extension beyond the end points may be close.
+                float ax = px-b.ax, ay = py-b.ay, bx = px-b.bx, by = py-b.by;
+                float pdA = fabsf(ax*b.aDirY-ay*b.aDirX), pdB = fabsf(bx*b.bDirY-by*b.bDirX);
+                bool nearA = pdA <= edgeLimit && ax*b.aBisectorX+ay*b.aBisectorY >= -tolerance && ax*b.aDirX+ay*b.aDirY <= tolerance;
+                bool nearB = pdB <= edgeLimit && bx*b.bBisectorX+by*b.bBisectorY <= tolerance && bx*b.bDirX+by*b.bDirY >= -tolerance;
+                // Here, both perpendicular distances are lower than edgeLimit and therefore than the edge's true distance
+                if (nearA)
+                    addPerpendicularA(edges[e], p, DBL_MAX);
+                if (nearB)
+                    addPerpendicularB(edges[e], p, DBL_MAX);
+                continue;
+            }
+            double param;
+            SignedDistance distance = signedDistance(edges[e], p, param);
+            for (int i = 0; i < 3; ++i)
+                if (b.color>>i&1) {
+                    c[i].addTrueDistance(e, distance, param);
+                    limit[i] = fminf(limit[i], float(fabs(distance.distance))+tolerance);
+                }
+            addPerpendicularA(edges[e], p, fabs(distance.distance));
+            addPerpendicularB(edges[e], p, fabs(distance.distance));
+        }
+    }
+
+    /// Adds the perpendicular distance to the extension of the edge beyond its start point
+    DEV void addPerpendicularA(const Edge &e, Vec2 p, double trueDistance) {
         Vec2 ap = p-e.p[0];
-        Vec2 bp = p-e.p[e.type];
         if (dot(ap, e.aBisector) > 0 && !(e.flags&EDGE_NO_A_DIR) && dot(ap, e.aDir) < 0) {
             double pd = cross(ap, e.aDir);
-            if (fabs(pd) < fabs(distance.distance))
-                for (int i = 0; i < 3; ++i)
-                    if (e.color>>i&1)
-                        c[i].addPerpendicularDistance(pd);
+            if (fabs(pd) < trueDistance)
+                addPerpendicularDistance(e.color, pd);
         }
+    }
+
+    /// Adds the perpendicular distance to the extension of the edge beyond its end point
+    DEV void addPerpendicularB(const Edge &e, Vec2 p, double trueDistance) {
+        Vec2 bp = p-e.p[e.type];
         if (dot(bp, e.bBisector) < 0 && !(e.flags&EDGE_NO_B_DIR) && dot(bp, e.bDir) > 0) {
             double pd = cross(bp, e.bDir);
-            if (fabs(pd) < fabs(distance.distance))
-                for (int i = 0; i < 3; ++i)
-                    if (e.color>>i&1)
-                        c[i].addPerpendicularDistance(pd);
+            if (fabs(pd) < trueDistance)
+                addPerpendicularDistance(e.color, pd);
         }
     }
 

@@ -14,7 +14,7 @@ namespace gpu {
 #define TILE_W 8
 #define TILE_H 4
 #define TILE_SIZE (TILE_W*TILE_H)
-#define TILES_PER_BLOCK 2
+#define TILES_PER_BLOCK 1
 #define BLOCK_SIZE (TILES_PER_BLOCK*TILE_SIZE)
 
 /// Glyphs with more contours than this are left to the CPU
@@ -30,6 +30,7 @@ struct Scene {
     const Glyph *glyphs;
     const Contour *contours;
     const Edge *edges;
+    const EdgeBounds *bounds;
     int glyphCount;
     /// Outputs of the distance kernel
     float *field;
@@ -46,7 +47,7 @@ struct Pixel {
 
 /// Finds the pixel assigned to the current thread. Returns false if there is none.
 static DEV bool locatePixel(Pixel &pixel, const Scene &scene, int firstTile, int tileCount) {
-    int tile = blockIdx.x*TILES_PER_BLOCK+threadIdx.x/TILE_SIZE;
+    int tile = blockIdx.x;
     if (tile >= tileCount)
         return false;
     tile += firstTile;
@@ -79,8 +80,7 @@ static DEV MultiDistance overlappingDistance(const Scene &scene, const Glyph &g,
     for (int i = 0; i < contourCount; ++i) {
         Selector selector;
         selector.reset();
-        for (int e = contours[i].edgeStart; e < contours[i].edgeEnd; ++e)
-            selector.addEdge(scene.edges, e, p);
+        selector.addContour(scene.edges, scene.bounds, contours[i].edgeStart, contours[i].edgeEnd, p, g.tolerance);
         MultiDistance d = selector.distance(scene.edges, p);
         contourDistances[i] = d;
         shape.merge(selector);
@@ -448,6 +448,7 @@ struct FlatGlyphs {
     std::vector<Glyph> glyphs;
     std::vector<Contour> contours;
     std::vector<Edge> edges;
+    std::vector<EdgeBounds> bounds;
     std::vector<int> edgeGlyphs;
     int pixels = 0, tiles = 0;
 
@@ -474,6 +475,14 @@ struct FlatGlyphs {
         }
         g.contourEnd = (int) contours.size();
         edgeGlyphs.resize(edges.size(), (int) glyphs.size());
+        // Everything is computed from coordinates no larger than this, each with a relative error of around 1e-7
+        double maxCoord = std::max(
+            std::max(fabs(g.translate.x), fabs(g.w/g.scale-g.translate.x)),
+            std::max(fabs(g.translate.y), fabs(g.h/g.scale-g.translate.y))
+        );
+        for (size_t i = contours[g.contourStart].edgeStart; i < edges.size(); ++i)
+            maxCoord = std::max(maxCoord, (double) std::max(std::max(fabsf(bounds[i].xMin), fabsf(bounds[i].xMax)), std::max(fabsf(bounds[i].yMin), fabsf(bounds[i].yMax))));
+        g.tolerance = float(4e-6*maxCoord);
         pixels += g.w*g.h;
         tiles += ((g.w+TILE_W-1)/TILE_W)*((g.h+TILE_H-1)/TILE_H);
         glyphs.push_back(g);
@@ -498,6 +507,22 @@ private:
         int commonColor = prev->color&edge->color;
         e.flags = (!aDir ? EDGE_NO_A_DIR : 0)|(!bDir ? EDGE_NO_B_DIR : 0)|(!(commonColor&(commonColor-1)) ? EDGE_STARTS_WITH_CORNER : 0);
         edges.push_back(e);
+
+        EdgeBounds b = { };
+        b.ax = float(e.p[0].x), b.ay = float(e.p[0].y);
+        b.bx = float(e.p[e.type].x), b.by = float(e.p[e.type].y);
+        b.xMin = b.yMin = FLT_MAX, b.xMax = b.yMax = -FLT_MAX;
+        for (int i = 0; i <= e.type; ++i) {
+            b.xMin = std::min(b.xMin, float(e.p[i].x)), b.xMax = std::max(b.xMax, float(e.p[i].x));
+            b.yMin = std::min(b.yMin, float(e.p[i].y)), b.yMax = std::max(b.yMax, float(e.p[i].y));
+        }
+        b.aDirX = float(e.aDir.x), b.aDirY = float(e.aDir.y);
+        b.bDirX = float(e.bDir.x), b.bDirY = float(e.bDir.y);
+        b.aBisectorX = float(e.aBisector.x), b.aBisectorY = float(e.aBisector.y);
+        b.bBisectorX = float(e.bBisector.x), b.bBisectorY = float(e.bBisector.y);
+        b.color = e.color;
+        b.startColor = edge->color|prev->color;
+        bounds.push_back(b);
     }
 };
 
@@ -510,6 +535,7 @@ class Generator {
     DeviceArray<Glyph> glyphs;
     DeviceArray<Contour> contours;
     DeviceArray<Edge> edges;
+    DeviceArray<EdgeBounds> bounds;
     DeviceArray<int> edgeGlyphs;
     DeviceArray<float> field;
     DeviceArray<signed char> match;
@@ -519,13 +545,13 @@ class Generator {
 public:
     bool process(T *atlas, int atlasWidth, const FlatGlyphs &flat, const msdfgen::ErrorCorrectionConfig &ec, GPUGeneratorTimes &times) {
         Clock::time_point clock = Clock::now();
-        if (!(glyphs.upload(flat.glyphs) && contours.upload(flat.contours) && edges.upload(flat.edges) && edgeGlyphs.upload(flat.edgeGlyphs)))
+        if (!(glyphs.upload(flat.glyphs) && contours.upload(flat.contours) && edges.upload(flat.edges) && bounds.upload(flat.bounds) && edgeGlyphs.upload(flat.edgeGlyphs)))
             return false;
         if (!(field.resize((size_t) N*flat.pixels) && match.resize(flat.pixels) && stencil.resize(flat.pixels) && ambiguous.resize(1)))
             return false;
         times.upload += msSince(clock);
 
-        Scene scene = { glyphs, contours, edges, (int) flat.glyphs.size(), field, match, stencil, ambiguous };
+        Scene scene = { glyphs, contours, edges, bounds, (int) flat.glyphs.size(), field, match, stencil, ambiguous };
         CHECK(cudaMemset(ambiguous, 0, sizeof(int)));
         CHECK(cudaMemset(stencil, ec.mode == msdfgen::ErrorCorrectionConfig::EDGE_ONLY ? PROTECTED : 0, flat.pixels));
 
