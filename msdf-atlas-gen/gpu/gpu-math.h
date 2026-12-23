@@ -269,8 +269,7 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
     }
     // The iterative search only has to find the parameter t, whose error has a negligible (quadratic) effect on the distance, so it runs in single precision.
     // The distance itself is then computed in double precision. This doesn't hold very close to the curve (where the effect is linear and the sign is at stake)
-    // if the search hasn't converged (where the result depends on the exact values of all steps), or if it comes close to an end point (where it may stop one step
-    // earlier or later), so in those cases, the search is repeated in double precision.
+    // or if the search hasn't converged (where the result depends on the exact values of all steps), so in those cases, the search is repeated in double precision.
     float qax = float(qa.x), qay = float(qa.y), abx = float(ab.x), aby = float(ab.y), brx = float(br.x), bry = float(br.y), asx = float(as.x), asy = float(as.y);
     float found[CUBIC_SEARCH_STARTS+1], foundDistance[CUBIC_SEARCH_STARTS+1];
     bool inexact[CUBIC_SEARCH_STARTS+1];
@@ -280,7 +279,8 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
         float t = 1.f/CUBIC_SEARCH_STARTS*i, improvedT = t;
         float qex, qey, lastStep;
         int step = 0;
-        bool nearEndpoint = false;
+        // Set if the search in single precision may take a different path than in double precision
+        bool unstable = false;
         do {
             t = improvedT;
             qex = qax+t*(3*abx+t*(3*brx+t*asx)), qey = qay+t*(3*aby+t*(3*bry+t*asy));
@@ -288,16 +288,23 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
                 break;
             float d1x = 3*abx+t*(6*brx+3*t*asx), d1y = 3*aby+t*(6*bry+3*t*asy);
             float d2x = 6*brx+6*t*asx, d2y = 6*bry+6*t*asy;
-            improvedT = t-(qex*d1x+qey*d1y)/(d1x*d1x+d1y*d1y+qex*d2x+qey*d2y);
+            float d1d1 = d1x*d1x+d1y*d1y, qed2 = qex*d2x+qey*d2y;
+            improvedT = t-(qex*d1x+qey*d1y)/(d1d1+qed2);
+            // The denominator is a small difference of large numbers or the derivative is close to zero
+            unstable |= fabsf(d1d1+qed2) < 1e-3f*d1d1 || d1d1 < 1e-3f*size*size;
             lastStep = improvedT-t;
-            nearEndpoint |= fabsf(improvedT) < 1e-3f || fabsf(improvedT-1) < 1e-3f;
+            // The search may stop one step earlier or later
+            unstable |= fabsf(improvedT) < 1e-3f || fabsf(improvedT-1) < 1e-3f;
             ++step;
         } while (improvedT > 0 && improvedT < 1);
         found[i] = t;
         // If not even the first step stays within the curve, the starting point isn't considered
-        foundDistance[i] = step > 1 || nearEndpoint ? sqrtf(qex*qex+qey*qey) : FLT_MAX;
-        inexact[i] = !(fabsf(lastStep) < 1e-3f && foundDistance[i] > 1e-2f*size) || nearEndpoint;
-        nearest = fminf(nearest, foundDistance[i]);
+        foundDistance[i] = step > 1 ? sqrtf(qex*qex+qey*qey) : FLT_MAX;
+        inexact[i] = unstable || !(fabsf(lastStep) < 1e-3f && foundDistance[i] > 1e-2f*size);
+        if (unstable)
+            foundDistance[i] = 0; // Always try again
+        else
+            nearest = fminf(nearest, foundDistance[i]);
     }
     float previous = -1.f;
     for (int i = 0; i <= CUBIC_SEARCH_STARTS; ++i)
