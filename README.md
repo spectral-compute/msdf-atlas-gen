@@ -1,6 +1,82 @@
 
 # Multi-channel signed distance field atlas generator
 
+## Experimental fork: CUDA version of the MSDF generator
+
+This is an experimental fork of [msdf-atlas-gen](https://github.com/Chlumsky/msdf-atlas-gen) by Viktor Chlumský.
+It adds a CUDA version of the `msdf` / `mtsdf` generator, compiled with [SCALE](https://scale-lang.com) to run on an AMD GPU.
+
+It was written by an AI coding agent (Claude) in 70 minutes, from first reading the code to the final version.
+It isn't connected to or endorsed by the original author, and it isn't maintained.
+**Please don't report problems with this fork to the original project.** The original README follows below, unchanged.
+
+### Building
+
+You need SCALE, CMake, Ninja, a C++ compiler, and the development packages of FreeType and libpng
+(on Ubuntu: `sudo apt install cmake ninja-build g++ libfreetype-dev libpng-dev`).
+In a clone of this repository, on the branch `gpu`:
+
+```
+git submodule update --init --recursive
+SCALE=/opt/scale     # where SCALE is installed
+source $SCALE/bin/scaleenv gfx1100     # your GPU's target, gfx1100 is the Radeon Pro W7800
+cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-march=native" -DMSDF_ATLAS_USE_CUDA=ON -DMSDF_ATLAS_USE_VCPKG=OFF -DMSDF_ATLAS_USE_SKIA=OFF -DMSDFGEN_DISABLE_SVG=ON
+cmake --build build
+```
+
+### Running
+
+In the same shell, with a font of your choice:
+
+```
+build/bin/msdf-atlas-gen -font NotoSans-Regular.ttf -type msdf -format png -imageout atlas.png -timing -gpu
+```
+
+- `-gpu` generates the distance fields on the GPU. Without it, the original CPU code runs.
+- `-timing` prints how long generating the atlas took, on the CPU or the GPU, in milliseconds.
+
+The GPU version supports the types `msdf` and `mtsdf` with the default settings of a build without Skia (overlap support and scanline pass on).
+With other types or settings, `-gpu` prints a note and uses the CPU. Very complex glyphs (more than 96 contours or 1024 edges) are also generated on the CPU.
+In a build with Skia, add `-nopreprocess` to use the GPU.
+
+### Results
+
+A large atlas: 27,653 characters of Noto Sans SC at 48 pixels per em, 9100 &times; 8968 pixels.
+Radeon Pro W7800 with SCALE 1.8.0, compared with 16 cores of an AMD EPYC 9965 (one thread per core). Medians of at least 7 runs, including GPU start-up:
+
+| |CPU, 16 cores|GPU|Speedup|
+|-|-|-|-|
+|Generating the atlas|18.3 s|1.55 s|11.8&times;|
+|Whole program, uncompressed output (`-format bin`)|19.2 s|2.48 s|7.7&times;|
+|Whole program, PNG output|83.3 s|66.7 s|1.25&times;|
+
+- PNG gains little because compressing the image takes most of the time and runs on one CPU thread.
+- The CPU threads were each tied to a core. Without that, the CPU was slightly faster (17.6 s for the atlas), which makes the speedups 11.3&times; and 7.5&times;.
+- **Small fonts are slower on the GPU:** the ASCII characters of Noto Sans take 0.23 s instead of 0.02 s, because starting the GPU takes about 0.2 s.
+- With more CPU cores the gap closes: 3.2&times; for generating the atlas against 64 cores, and all 384 cores of that machine are faster than the GPU.
+- It has only been tested on one Radeon Pro W7800. It hasn't been built with NVIDIA's `nvcc` or run on an NVIDIA GPU.
+
+The large atlas was made with these options, where `ideographs.txt` contains `[0x20, 0x7e] [0x3400, 0x4dbf] [0x4e00, 0x9fff]`:
+
+```
+build/bin/msdf-atlas-gen -font NotoSansSC-Regular.otf -charset ideographs.txt -size 48 -type msdf -uniformgrid -nokerning -format bin -imageout atlas.bin -timing -gpu
+```
+
+### Correctness
+
+The 8-bit output was identical to the original's in all 36 configurations tested (1.97 billion values).
+32-bit float output differed by at most 9.5e-7. To repeat the comparison:
+
+```
+python3 test/compare-gpu-cpu.py build/bin/msdf-atlas-gen --latin NotoSans-Regular.ttf --cjk NotoSansSC-Regular.otf
+```
+
+### License
+
+Unchanged: [MIT](LICENSE.txt), with the original copyright notice.
+
+---
+
 This is a utility for generating compact font atlases using [MSDFgen](https://github.com/Chlumsky/msdfgen).
 
 The atlas generator loads a subset of glyphs from a TTF or OTF font file, generates a distance field for each of them, and tightly packs them into an atlas bitmap (example below). The finished atlas and/or its layout metadata can be exported as an [Artery Font](https://github.com/Chlumsky/artery-font-format) file, a plain image file, a CSV sheet or a structured JSON file.
