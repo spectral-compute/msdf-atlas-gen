@@ -269,7 +269,8 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
     }
     // The iterative search only has to find the parameter t, whose error has a negligible (quadratic) effect on the distance, so it runs in single precision.
     // The distance itself is then computed in double precision. This doesn't hold very close to the curve (where the effect is linear and the sign is at stake)
-    // or if the search hasn't converged (where the result depends on the exact values of all steps), so in those cases, the search is repeated in double precision.
+    // if the search hasn't converged (where the result depends on the exact values of all steps), or if it comes close to an end point (where it may stop one step
+    // earlier or later), so in those cases, the search is repeated in double precision.
     float qax = float(qa.x), qay = float(qa.y), abx = float(ab.x), aby = float(ab.y), brx = float(br.x), bry = float(br.y), asx = float(as.x), asy = float(as.y);
     float found[CUBIC_SEARCH_STARTS+1], foundDistance[CUBIC_SEARCH_STARTS+1];
     bool inexact[CUBIC_SEARCH_STARTS+1];
@@ -279,6 +280,7 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
         float t = 1.f/CUBIC_SEARCH_STARTS*i, improvedT = t;
         float qex, qey, lastStep;
         int step = 0;
+        bool nearEndpoint = false;
         do {
             t = improvedT;
             qex = qax+t*(3*abx+t*(3*brx+t*asx)), qey = qay+t*(3*aby+t*(3*bry+t*asy));
@@ -288,23 +290,25 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
             float d2x = 6*brx+6*t*asx, d2y = 6*bry+6*t*asy;
             improvedT = t-(qex*d1x+qey*d1y)/(d1x*d1x+d1y*d1y+qex*d2x+qey*d2y);
             lastStep = improvedT-t;
+            nearEndpoint |= fabsf(improvedT) < 1e-3f || fabsf(improvedT-1) < 1e-3f;
             ++step;
         } while (improvedT > 0 && improvedT < 1);
         found[i] = t;
         // If not even the first step stays within the curve, the starting point isn't considered
-        foundDistance[i] = step > 1 ? sqrtf(qex*qex+qey*qey) : FLT_MAX;
-        inexact[i] = !(fabsf(lastStep) < 1e-3f && foundDistance[i] > 1e-4f*size);
+        foundDistance[i] = step > 1 || nearEndpoint ? sqrtf(qex*qex+qey*qey) : FLT_MAX;
+        inexact[i] = !(fabsf(lastStep) < 1e-3f && foundDistance[i] > 1e-2f*size) || nearEndpoint;
         nearest = fminf(nearest, foundDistance[i]);
     }
     float previous = -1.f;
     for (int i = 0; i <= CUBIC_SEARCH_STARTS; ++i)
         // Different starting points usually lead to the same solution
-        if (foundDistance[i] < FLT_MAX && foundDistance[i] <= nearest*1.0001f+1e-5f*size && fabsf(found[i]-previous) > 1e-5f) {
+        if (foundDistance[i] < FLT_MAX && foundDistance[i] <= nearest*1.0001f+1e-5f*size && (inexact[i] || fabsf(found[i]-previous) > 1e-5f)) {
             previous = found[i];
             double t = found[i];
             if (inexact[i]) {
                 t = 1./CUBIC_SEARCH_STARTS*i;
-                for (int step = 0; step < CUBIC_SEARCH_STEPS; ++step) {
+                int step = 0;
+                for (; step < CUBIC_SEARCH_STEPS; ++step) {
                     Vec2 qe = qa+3*t*ab+3*t*t*br+t*t*t*as;
                     Vec2 d1 = 3*ab+6*t*br+3*t*t*as;
                     double improvedT = t-dot(qe, d1)/(dot(d1, d1)+dot(qe, 6*br+6*t*as));
@@ -312,6 +316,8 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
                         break;
                     t = improvedT;
                 }
+                if (!step)
+                    continue;
             }
             Vec2 qe = qa+3*t*ab+3*t*t*br+t*t*t*as;
             distance = length(qe);
@@ -502,6 +508,8 @@ struct Channel {
 
 struct MultiDistance {
     double r, g, b;
+    /// True distance (4th channel), only computed if there is one
+    double a;
     DEV double resolve() const { return median(r, g, b); }
 };
 
@@ -603,8 +611,9 @@ struct Selector {
         c[0].merge(other.c[0]), c[1].merge(other.c[1]), c[2].merge(other.c[2]);
     }
 
+    template <int N>
     DEV MultiDistance distance(const Edge *edges, Vec2 p) const {
-        return MultiDistance { c[0].distance(edges, p), c[1].distance(edges, p), c[2].distance(edges, p) };
+        return MultiDistance { c[0].distance(edges, p), c[1].distance(edges, p), c[2].distance(edges, p), N >= 4 ? trueDistance() : 0 };
     }
 
     DEV double trueDistance() const {

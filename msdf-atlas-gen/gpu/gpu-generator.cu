@@ -160,7 +160,8 @@ static DEV void cullEdges(TileEdges &tile, const Scene &scene, const Glyph &g, c
 }
 
 /// OverlappingContourCombiner
-static DEV MultiDistance overlappingDistance(const Scene &scene, const TileEdges &tile, const Glyph &g, Vec2 p, double &trueDistance) {
+template <int N>
+static DEV MultiDistance overlappingDistance(const Scene &scene, const TileEdges &tile, const Glyph &g, Vec2 p) {
     MultiDistance contourDistances[MAX_CONTOURS];
     Selector shape, inner, outer;
     shape.reset(), inner.reset(), outer.reset();
@@ -172,7 +173,7 @@ static DEV MultiDistance overlappingDistance(const Scene &scene, const TileEdges
         Selector selector;
         selector.reset();
         selector.addContour(edges, scene.bounds+firstEdge, tile.distance, tile.contourStart[i], tile.contourStart[i+1], p, g.tolerance);
-        MultiDistance d = selector.distance(edges, p);
+        MultiDistance d = selector.distance<N>(edges, p);
         contourDistances[i] = d;
         shape.merge(selector);
         if (contours[i].winding > 0 && d.resolve() >= 0)
@@ -180,11 +181,9 @@ static DEV MultiDistance overlappingDistance(const Scene &scene, const TileEdges
         if (contours[i].winding < 0 && d.resolve() <= 0)
             outer.merge(selector);
     }
-    trueDistance = shape.trueDistance();
-
-    MultiDistance shapeDistance = shape.distance(edges, p);
-    MultiDistance innerDistance = inner.distance(edges, p);
-    MultiDistance outerDistance = outer.distance(edges, p);
+    MultiDistance shapeDistance = shape.distance<N>(edges, p);
+    MultiDistance innerDistance = inner.distance<N>(edges, p);
+    MultiDistance outerDistance = outer.distance<N>(edges, p);
     double innerScalar = innerDistance.resolve(), outerScalar = outerDistance.resolve();
     MultiDistance distance;
     double scalar;
@@ -234,13 +233,12 @@ __global__ void distanceKernel(Scene scene, int firstTile, int tileCount) {
         return;
     Vec2 p = { (pixel.x+.5)/g.scale-g.translate.x, (pixel.y+.5)/g.scale-g.translate.y };
 
-    double trueDistance;
-    MultiDistance d = overlappingDistance(scene, tile, g, p, trueDistance);
+    MultiDistance d = overlappingDistance<N>(scene, tile, g, p);
     float v[4] = {
         float(g.mapScale*(d.r+g.mapTranslate)),
         float(g.mapScale*(d.g+g.mapTranslate)),
         float(g.mapScale*(d.b+g.mapTranslate)),
-        float(g.mapScale*(trueDistance+g.mapTranslate))
+        float(g.mapScale*(d.a+g.mapTranslate))
     };
 
     int winding = 0;
