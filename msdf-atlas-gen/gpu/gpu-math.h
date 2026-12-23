@@ -175,18 +175,25 @@ DEV Vec2 endDirection(const Edge &e) {
     return d;
 }
 
+/// param is only used in comparisons with 0 and 1, so it's one of -1, .5, 2 here, which saves a division
 DEV SignedDistance linearDistance(const Edge &e, Vec2 origin, double &param) {
     Vec2 aq = origin-e.p[0];
     Vec2 ab = e.p[1]-e.p[0];
-    param = dot(aq, ab)/dot(ab, ab);
-    Vec2 eq = (param > .5 ? e.p[1] : e.p[0])-origin;
-    double endpointDistance = length(eq);
-    if (param > 0 && param < 1) {
+    double projection = dot(aq, ab), lengthSquared = dot(ab, ab);
+    param = projection < 0 ? -1 : projection > lengthSquared ? 2 : .5;
+    Vec2 eq = (projection > .5*lengthSquared ? e.p[1] : e.p[0])-origin;
+    double endpointDistanceSquared = dot(eq, eq);
+    if (projection > 0 && projection < lengthSquared) {
         double orthoDistance = cross(aq, e.aDir);
-        if (fabs(orthoDistance) < endpointDistance)
+        // The square root is only needed if it's a close call
+        if (orthoDistance*orthoDistance < (1-1e-12)*endpointDistanceSquared || fabs(orthoDistance) < sqrt(endpointDistanceSquared))
             return SignedDistance { orthoDistance, 0 };
     }
-    return SignedDistance { nonZeroSign(cross(aq, ab))*endpointDistance, fabs(dot(e.aDir, normalize(eq))) };
+    double endpointDistance = sqrt(endpointDistanceSquared);
+    Vec2 direction = { 0, 1 };
+    if (endpointDistance)
+        direction.x = eq.x/endpointDistance, direction.y = eq.y/endpointDistance;
+    return SignedDistance { nonZeroSign(cross(aq, ab))*endpointDistance, fabs(dot(e.aDir, direction)) };
 }
 
 /// Common ending of the quadratic and cubic distance
@@ -273,7 +280,7 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
         found[i] = t;
         // If not even the first step stays within the curve, the starting point isn't considered
         foundDistance[i] = step > 1 ? sqrtf(qex*qex+qey*qey) : FLT_MAX;
-        inexact[i] = !(fabsf(lastStep) < 1e-3f && foundDistance[i] > 1e-3f*size);
+        inexact[i] = !(fabsf(lastStep) < 1e-3f && foundDistance[i] > 1e-4f*size);
         nearest = fminf(nearest, foundDistance[i]);
     }
     float previous = -1.f;
