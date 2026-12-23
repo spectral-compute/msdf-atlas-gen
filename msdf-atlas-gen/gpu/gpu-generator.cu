@@ -487,7 +487,8 @@ struct FlatGlyphs {
             std::max(fabs(g.translate.y), fabs(g.h/g.scale-g.translate.y))
         );
         for (size_t i = contours[g.contourStart].edgeStart; i < edges.size(); ++i)
-            maxCoord = std::max(maxCoord, (double) std::max(std::max(fabsf(bounds[i].xMin), fabsf(bounds[i].xMax)), std::max(fabsf(bounds[i].yMin), fabsf(bounds[i].yMax))));
+            for (int j = 0; j <= edges[i].type; ++j)
+                maxCoord = std::max(maxCoord, std::max(fabs(edges[i].p[j].x), fabs(edges[i].p[j].y)));
         g.tolerance = float(4e-6*maxCoord);
         pixels += g.w*g.h;
         tiles += ((g.w+TILE_W-1)/TILE_W)*((g.h+TILE_H-1)/TILE_H);
@@ -517,18 +518,49 @@ private:
         EdgeBounds b = { };
         b.ax = float(e.p[0].x), b.ay = float(e.p[0].y);
         b.bx = float(e.p[e.type].x), b.by = float(e.p[e.type].y);
-        b.xMin = b.yMin = FLT_MAX, b.xMax = b.yMax = -FLT_MAX;
-        for (int i = 0; i <= e.type; ++i) {
-            b.xMin = std::min(b.xMin, float(e.p[i].x)), b.xMax = std::max(b.xMax, float(e.p[i].x));
-            b.yMin = std::min(b.yMin, float(e.p[i].y)), b.yMax = std::max(b.yMax, float(e.p[i].y));
+        b.type = e.type;
+        if (e.type > 1) {
+            // Control points as a cubic curve
+            msdfgen::Point2 q[4] = { edge->controlPoints()[0], edge->controlPoints()[1], edge->controlPoints()[2], edge->controlPoints()[e.type] };
+            if (e.type == 2) {
+                q[2] = (2*q[1]+q[3])/3;
+                q[1] = (q[0]+2*q[1])/3;
+            }
+            b.deviation = float(maxDeviation(q, 0, 1));
+            for (int i = 0; i < 4; ++i) {
+                b.partDeviation = std::max(b.partDeviation, float(maxDeviation(q, .25*i, .25*(i+1))));
+                if (i) {
+                    msdfgen::Point2 point = blossom(q, .25*i, .25*i, .25*i);
+                    b.x[i-1] = float(point.x), b.y[i-1] = float(point.y);
+                }
+            }
         }
         b.aDirX = float(e.aDir.x), b.aDirY = float(e.aDir.y);
         b.bDirX = float(e.bDir.x), b.bDirY = float(e.bDir.y);
         b.aBisectorX = float(e.aBisector.x), b.aBisectorY = float(e.aBisector.y);
         b.bBisectorX = float(e.bBisector.x), b.bBisectorY = float(e.bBisector.y);
         b.color = e.color;
-        b.startColor = edge->color|prev->color;
         bounds.push_back(b);
+    }
+
+    /// Polar form of a cubic curve: blossom(t, t, t) is the point at t, blossom(s, s, t) and blossom(s, t, t) are the inner control points of the part between s and t.
+    static msdfgen::Point2 blossom(const msdfgen::Point2 q[4], double s, double t, double u) {
+        msdfgen::Point2 a = (1-s)*q[0]+s*q[1], b = (1-s)*q[1]+s*q[2], c = (1-s)*q[2]+s*q[3];
+        a = (1-t)*a+t*b, b = (1-t)*b+t*c;
+        return (1-u)*a+u*b;
+    }
+
+    /// Upper bound of the distance between the part of a cubic curve between s and t and its chord: The weights of the inner control points add up to at most 3/4.
+    static double maxDeviation(const msdfgen::Point2 q[4], double s, double t) {
+        msdfgen::LinearSegment chord(blossom(q, s, s, s), blossom(q, t, t, t));
+        return .75*std::max(distanceToChord(chord, blossom(q, s, s, t)), distanceToChord(chord, blossom(q, s, t, t)));
+    }
+
+    static double distanceToChord(const msdfgen::LinearSegment &chord, msdfgen::Point2 point) {
+        if (chord.p[0] == chord.p[1])
+            return (point-chord.p[0]).length();
+        double param;
+        return fabs(chord.signedDistance(point, param).distance);
     }
 };
 

@@ -36,12 +36,15 @@ enum {
 /// Single precision summary of an edge, used to find out which edges can be skipped
 struct EdgeBounds {
     float ax, ay, bx, by;
-    float xMin, yMin, xMax, yMax;
+    /// The edge is nowhere further than this from its chord (the line segment between its end points)
+    float deviation;
+    int type;
+    /// Points at 1/4, 1/2, 3/4 of a curve and the deviation from the four chords between them
+    float x[3], y[3];
+    float partDeviation;
     float aDirX, aDirY, bDirX, bDirY;
     float aBisectorX, aBisectorY, bBisectorX, bBisectorY;
     int color;
-    /// Color channels of all edges which contain the start point (this one and the previous one)
-    int startColor;
 };
 
 struct Contour {
@@ -147,6 +150,16 @@ DEV int solveCubic(double x[3], double a, double b, double c, double d) {
     return solveQuadratic(x, b, c, d);
 }
 
+/// Single precision distance between a point and a line segment
+DEV float segmentDistance(float px, float py, float ax, float ay, float bx, float by) {
+    float x = px-ax, y = py-ay;
+    float dx = bx-ax, dy = by-ay;
+    float lengthSquared = dx*dx+dy*dy;
+    float t = lengthSquared > 0.f ? fminf(fmaxf((x*dx+y*dy)/lengthSquared, 0.f), 1.f) : 0.f;
+    x -= t*dx, y -= t*dy;
+    return sqrtf(x*x+y*y);
+}
+
 DEV Vec2 startDirection(const Edge &e) {
     Vec2 d = e.p[1]-e.p[0];
     if (e.type > 1 && !d.x && !d.y)
@@ -233,30 +246,59 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
         minDistance = nonZeroSign(cross(epDir, qb))*distance;
         param = dot(epDir-qb, epDir)/dot(epDir, epDir);
     }
+    // The iterative search only has to find the parameter t, whose error has a negligible (quadratic) effect on the distance, so it runs in single precision.
+    // The distance itself is then computed in double precision. This doesn't hold very close to the curve (where the effect is linear and the sign is at stake)
+    // or if the search hasn't converged (where the result depends on the exact values of all steps), so in those cases, the search is repeated in double precision.
+    float qax = float(qa.x), qay = float(qa.y), abx = float(ab.x), aby = float(ab.y), brx = float(br.x), bry = float(br.y), asx = float(as.x), asy = float(as.y);
+    float found[CUBIC_SEARCH_STARTS+1], foundDistance[CUBIC_SEARCH_STARTS+1];
+    bool inexact[CUBIC_SEARCH_STARTS+1];
+    float size = fabsf(abx)+fabsf(aby)+fabsf(brx)+fabsf(bry)+fabsf(asx)+fabsf(asy);
+    float nearest = FLT_MAX;
     for (int i = 0; i <= CUBIC_SEARCH_STARTS; ++i) {
-        double t = 1./CUBIC_SEARCH_STARTS*i;
-        Vec2 qe = qa+3*t*ab+3*t*t*br+t*t*t*as;
-        Vec2 d1 = 3*ab+6*t*br+3*t*t*as;
-        Vec2 d2 = 6*br+6*t*as;
-        double improvedT = t-dot(qe, d1)/(dot(d1, d1)+dot(qe, d2));
-        if (improvedT > 0 && improvedT < 1) {
-            int remainingSteps = CUBIC_SEARCH_STEPS;
-            do {
-                t = improvedT;
-                qe = qa+3*t*ab+3*t*t*br+t*t*t*as;
-                d1 = 3*ab+6*t*br+3*t*t*as;
-                if (!--remainingSteps)
-                    break;
-                d2 = 6*br+6*t*as;
-                improvedT = t-dot(qe, d1)/(dot(d1, d1)+dot(qe, d2));
-            } while (improvedT > 0 && improvedT < 1);
+        float t = 1.f/CUBIC_SEARCH_STARTS*i, improvedT = t;
+        float qex, qey, lastStep;
+        int step = 0;
+        do {
+            t = improvedT;
+            qex = qax+t*(3*abx+t*(3*brx+t*asx)), qey = qay+t*(3*aby+t*(3*bry+t*asy));
+            if (step == CUBIC_SEARCH_STEPS)
+                break;
+            float d1x = 3*abx+t*(6*brx+3*t*asx), d1y = 3*aby+t*(6*bry+3*t*asy);
+            float d2x = 6*brx+6*t*asx, d2y = 6*bry+6*t*asy;
+            improvedT = t-(qex*d1x+qey*d1y)/(d1x*d1x+d1y*d1y+qex*d2x+qey*d2y);
+            lastStep = improvedT-t;
+            ++step;
+        } while (improvedT > 0 && improvedT < 1);
+        found[i] = t;
+        // If not even the first step stays within the curve, the starting point isn't considered
+        foundDistance[i] = step > 1 ? sqrtf(qex*qex+qey*qey) : FLT_MAX;
+        inexact[i] = !(fabsf(lastStep) < 1e-3f && foundDistance[i] > 1e-3f*size);
+        nearest = fminf(nearest, foundDistance[i]);
+    }
+    float previous = -1.f;
+    for (int i = 0; i <= CUBIC_SEARCH_STARTS; ++i)
+        // Different starting points usually lead to the same solution
+        if (foundDistance[i] < FLT_MAX && foundDistance[i] <= nearest*1.0001f+1e-5f*size && fabsf(found[i]-previous) > 1e-5f) {
+            previous = found[i];
+            double t = found[i];
+            if (inexact[i]) {
+                t = 1./CUBIC_SEARCH_STARTS*i;
+                for (int step = 0; step < CUBIC_SEARCH_STEPS; ++step) {
+                    Vec2 qe = qa+3*t*ab+3*t*t*br+t*t*t*as;
+                    Vec2 d1 = 3*ab+6*t*br+3*t*t*as;
+                    double improvedT = t-dot(qe, d1)/(dot(d1, d1)+dot(qe, 6*br+6*t*as));
+                    if (!(improvedT > 0 && improvedT < 1))
+                        break;
+                    t = improvedT;
+                }
+            }
+            Vec2 qe = qa+3*t*ab+3*t*t*br+t*t*t*as;
             distance = length(qe);
             if (distance < fabs(minDistance)) {
-                minDistance = nonZeroSign(cross(d1, qe))*distance;
+                minDistance = nonZeroSign(cross(3*ab+6*t*br+3*t*t*as, qe))*distance;
                 param = t;
             }
         }
-    }
     return finishDistance(e, qa, qb, minDistance, param);
 }
 
@@ -383,7 +425,8 @@ struct Channel {
     }
 
     DEV void addTrueDistance(int edge, const SignedDistance &distance, double param) {
-        if (distance < minTrue) {
+        // The edges are not always added in order, but if there are several equally close ones, it has to be the first one
+        if (distance < minTrue || (edge < nearEdge && !(minTrue < distance))) {
             minTrue = distance;
             nearEdge = edge;
             nearParam = param;
@@ -455,52 +498,69 @@ struct Selector {
                 c[i].addPerpendicularDistance(distance);
     }
 
+    /// Adds the exact distance to an edge and lowers the limits of its channels accordingly
+    DEV void addExact(const Edge *edges, int index, Vec2 p, float limit[3], float tolerance) {
+        const Edge &e = edges[index];
+        double param;
+        SignedDistance distance = signedDistance(e, p, param);
+        for (int i = 0; i < 3; ++i)
+            if (e.color>>i&1) {
+                c[i].addTrueDistance(index, distance, param);
+                limit[i] = fminf(limit[i], float(fabs(distance.distance))+tolerance);
+            }
+        addPerpendicularA(e, p, fabs(distance.distance));
+        addPerpendicularB(e, p, fabs(distance.distance));
+    }
+
     /// Adds all edges of a contour. Has the same result as MultiDistanceSelector::addEdge for each edge, but only computes the (expensive) exact distances to edges that can affect the result.
     DEV void addContour(const Edge *edges, const EdgeBounds *bounds, int start, int end, Vec2 p, float tolerance) {
         float px = float(p.x), py = float(p.y);
-        // For each channel, the distance to the nearest end point of an edge is an upper bound for the distance to the nearest edge.
-        float limit[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+        // For each channel, find the edge that is probably the nearest one and compute its exact distance, which is an upper bound.
+        float nearest[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+        int nearestEdge[3] = { -1, -1, -1 };
         for (int e = start; e < end; ++e) {
-            float x = px-bounds[e].ax, y = py-bounds[e].ay;
-            float d = x*x+y*y;
+            const EdgeBounds &b = bounds[e];
+            float d = segmentDistance(px, py, b.ax, b.ay, b.bx, b.by)+.5f*b.deviation;
             for (int i = 0; i < 3; ++i)
-                if (bounds[e].startColor>>i&1)
-                    limit[i] = fminf(limit[i], d);
+                if (b.color>>i&1 && d < nearest[i])
+                    nearest[i] = d, nearestEdge[i] = e;
         }
+        float limit[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
         for (int i = 0; i < 3; ++i)
-            limit[i] = limit[i] < FLT_MAX ? sqrtf(limit[i])+tolerance : FLT_MAX;
+            if (nearestEdge[i] >= 0 && !(i > 0 && nearestEdge[i] == nearestEdge[0]) && !(i > 1 && nearestEdge[i] == nearestEdge[1]))
+                addExact(edges, nearestEdge[i], p, limit, tolerance);
 
         for (int e = start; e < end; ++e) {
+            if (e == nearestEdge[0] || e == nearestEdge[1] || e == nearestEdge[2])
+                continue;
             const EdgeBounds &b = bounds[e];
             float edgeLimit = -1.f;
             for (int i = 0; i < 3; ++i)
                 if (b.color>>i&1)
                     edgeLimit = fmaxf(edgeLimit, limit[i]);
             edgeLimit += tolerance;
-            float dx = fmaxf(fmaxf(b.xMin-px, px-b.xMax), 0.f);
-            float dy = fmaxf(fmaxf(b.yMin-py, py-b.yMax), 0.f);
-            if (sqrtf(dx*dx+dy*dy) > edgeLimit+2*tolerance) {
-                // The edge is too far away, but its extension beyond the end points may be close.
-                float ax = px-b.ax, ay = py-b.ay, bx = px-b.bx, by = py-b.by;
-                float pdA = fabsf(ax*b.aDirY-ay*b.aDirX), pdB = fabsf(bx*b.bDirY-by*b.bDirX);
-                bool nearA = pdA <= edgeLimit && ax*b.aBisectorX+ay*b.aBisectorY >= -tolerance && ax*b.aDirX+ay*b.aDirY <= tolerance;
-                bool nearB = pdB <= edgeLimit && bx*b.bBisectorX+by*b.bBisectorY <= tolerance && bx*b.bDirX+by*b.bDirY >= -tolerance;
-                // Here, both perpendicular distances are lower than edgeLimit and therefore than the edge's true distance
-                if (nearA)
-                    addPerpendicularA(edges[e], p, DBL_MAX);
-                if (nearB)
-                    addPerpendicularB(edges[e], p, DBL_MAX);
+            bool tooFar = segmentDistance(px, py, b.ax, b.ay, b.bx, b.by)-b.deviation > edgeLimit+2*tolerance;
+            if (!tooFar && b.type > 1) {
+                float d = fminf(
+                    fminf(segmentDistance(px, py, b.ax, b.ay, b.x[0], b.y[0]), segmentDistance(px, py, b.x[0], b.y[0], b.x[1], b.y[1])),
+                    fminf(segmentDistance(px, py, b.x[1], b.y[1], b.x[2], b.y[2]), segmentDistance(px, py, b.x[2], b.y[2], b.bx, b.by))
+                );
+                tooFar = d-b.partDeviation > edgeLimit+2*tolerance;
+            }
+            if (!tooFar) {
+                addExact(edges, e, p, limit, tolerance);
                 continue;
             }
-            double param;
-            SignedDistance distance = signedDistance(edges[e], p, param);
-            for (int i = 0; i < 3; ++i)
-                if (b.color>>i&1) {
-                    c[i].addTrueDistance(e, distance, param);
-                    limit[i] = fminf(limit[i], float(fabs(distance.distance))+tolerance);
-                }
-            addPerpendicularA(edges[e], p, fabs(distance.distance));
-            addPerpendicularB(edges[e], p, fabs(distance.distance));
+            // The edge is too far away, but its extension beyond the end points may be close.
+            float ax = px-b.ax, ay = py-b.ay, bx = px-b.bx, by = py-b.by;
+            float pdA = fabsf(ax*b.aDirY-ay*b.aDirX), pdB = fabsf(bx*b.bDirY-by*b.bDirX);
+            bool nearA = pdA <= edgeLimit && ax*b.aBisectorX+ay*b.aBisectorY >= -tolerance && ax*b.aDirX+ay*b.aDirY <= tolerance;
+            bool nearB = pdB <= edgeLimit && bx*b.bBisectorX+by*b.bBisectorY <= tolerance && bx*b.bDirX+by*b.bDirY >= -tolerance;
+            // Here, both perpendicular distances are lower than edgeLimit and therefore than the edge's true distance
+            if (nearA)
+                addPerpendicularA(edges[e], p, DBL_MAX);
+            if (nearB)
+                addPerpendicularB(edges[e], p, DBL_MAX);
         }
     }
 
