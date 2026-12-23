@@ -269,7 +269,8 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
     }
     // The iterative search only has to find the parameter t, whose error has a negligible (quadratic) effect on the distance, so it runs in single precision.
     // The distance itself is then computed in double precision. This doesn't hold very close to the curve (where the effect is linear and the sign is at stake)
-    // or if the search hasn't converged (where the result depends on the exact values of all steps), so in those cases, the search is repeated in double precision.
+    // or if the search hasn't converged (where the result depends on the exact values of all steps, and there may be several almost equally close points),
+    // so in those cases, the search is repeated in double precision.
     float qax = float(qa.x), qay = float(qa.y), abx = float(ab.x), aby = float(ab.y), brx = float(br.x), bry = float(br.y), asx = float(as.x), asy = float(as.y);
     float found[CUBIC_SEARCH_STARTS+1], foundDistance[CUBIC_SEARCH_STARTS+1];
     bool inexact[CUBIC_SEARCH_STARTS+1];
@@ -300,7 +301,9 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
         found[i] = t;
         // If not even the first step stays within the curve, the starting point isn't considered
         foundDistance[i] = step > 1 ? sqrtf(qex*qex+qey*qey) : FLT_MAX;
-        inexact[i] = unstable || !(fabsf(lastStep) < 1e-3f && foundDistance[i] > 1e-2f*size);
+        // Only a search that has clearly converged, or left the curve with the first step, is certain to end up at the same point as in double precision
+        unstable |= step > 1 && !(fabsf(lastStep) < 1e-3f);
+        inexact[i] = unstable || !(foundDistance[i] > 1e-2f*size);
         if (unstable)
             foundDistance[i] = 0; // Always try again
         else
@@ -310,7 +313,8 @@ DEV SignedDistance cubicDistance(const Edge &e, Vec2 origin, double &param) {
     for (int i = 0; i <= CUBIC_SEARCH_STARTS; ++i)
         // Different starting points usually lead to the same solution
         if (foundDistance[i] < FLT_MAX && foundDistance[i] <= nearest*1.0001f+1e-5f*size && (inexact[i] || fabsf(found[i]-previous) > 1e-5f)) {
-            previous = found[i];
+            if (!inexact[i])
+                previous = found[i];
             double t = found[i];
             if (inexact[i]) {
                 t = 1./CUBIC_SEARCH_STARTS*i;
